@@ -28,9 +28,9 @@ MediaOrganizer is an intelligent, automated Android application built with Kotli
 - **Organize Undo:** Every organize batch is recorded in a local SQLite/Room database (including original path, new path, synchronized subtitle paths, and batch timestamp). Revert any batch with a single tap to restore all files and subtitles to their exact original locations and remove newly created directories.
 - **Cleanup Undo:** Junk cleanup batches stage removed files in a secure trash directory and track deleted empty folders, allowing full reversal of any cleanup operation.
 
-### ⚡ Offline Metadata Cache (90-Day TTL)
-- Background caching for TVMaze API and Wikipedia episode metadata stored in Room.
-- Re-scans become instant, API rate limits are avoided, and media renaming functions completely offline for previously queried TV shows.
+### 🌐 Live Online Metadata Fetching
+- Direct online queries to the TVMaze API and Wikipedia scrapers for fresh, accurate episode listings and movie titles every time.
+- Automatic fallback from TVMaze to Wikipedia to ensure maximum episode title coverage across series without stale cached entries.
 
 ### 🐕 Background Watchdog (WorkManager)
 - Periodically scans your configured Source Directory in the background when the phone is idle or charging.

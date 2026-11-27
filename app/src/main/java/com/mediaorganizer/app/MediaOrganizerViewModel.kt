@@ -353,7 +353,7 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
             }
 
             withContext(Dispatchers.Main) {
-                addLog("🔍 Classification complete. Found ${rawItems.size} items. Checking cache & metadata...")
+                addLog("🔍 Classification complete. Found ${rawItems.size} items. Fetching metadata online...")
             }
 
             val previewList = withContext(Dispatchers.IO) {

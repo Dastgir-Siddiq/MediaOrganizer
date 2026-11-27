@@ -313,49 +313,77 @@ object MediaScanner {
         return TvEpisodeInfo(cleanedShowName, season, episode, episodeEnd, fullTag, tags, titleHint)
     }
 
+    private val TITLE_HINT_STOP_WORDS = setOf(
+        // Resolutions
+        "2160p", "4k", "1080p", "720p", "480p", "576p", "1080i", "uhd", "fhd", "hd", "sd",
+        // Codecs
+        "hevc", "x265", "x264", "h265", "h264", "h.265", "h.264", "av1", "10bit", "10-bit", "8bit", "8-bit", "12bit",
+        // Audio qualifiers
+        "aac", "ac3", "eac3", "dts", "ddp", "atmos", "truehd", "flac", "mp3", "opus", "dd5.1", "ddp5.1", "dd2.0", "ddp2.0",
+        "5.1ch", "7.1ch", "dualaudio", "multiaudio",
+        // Sources
+        "web-dl", "webdl", "webrip", "bluray", "blu-ray", "brrip", "bdrip", "hdrip", "dvdrip", "remux", "hdtv",
+        "hdcam", "hdts", "hdtc", "cam", "telesync", "dvdscr",
+        // HDR
+        "hdr", "hdr10", "hdr10plus", "hdr10+", "dovi", "dv", "sdr",
+        // Subtitles
+        "sub", "subs", "subbed", "esub", "esubs", "msub", "msubs", "hardsub", "softsub", "engsub", "engsubs",
+        // Editions
+        "proper", "repack", "unrated", "imax", "remastered",
+        // Streaming services
+        "amzn", "dsnp", "atvp", "pcok", "pmtp", "crav", "netflix", "hmax", "zee5", "hotstar", "sonyliv", "jiocinema", "hulu",
+        // Release groups & sites
+        "moviesflix", "moviesmod", "vegamovies", "bollyflix", "pahe", "psa", "1tamilmv", "tamilmv", "tamilblasters", "cinevood",
+        "filmyzilla", "katmoviehd", "worldfree4u", "extramovies", "galaxytv", "megastaury", "yts", "rarbg", "yify", "eztv", "tgx", "flux", "ettv",
+        // Standalone domain extensions
+        "cc", "xyz", "cfd", "pw"
+    )
+
     internal fun extractEpisodeTitleHint(afterTag: String): String {
         val trimmed = afterTag.trimStart(' ', '.', '-', '_')
         if (trimmed.isEmpty()) return ""
 
-        val stopTagRegex = Regex(
-            "^(?:2160p|4k|1080p|720p|480p|1080i|576p|hevc|x265|x264|h\\.?265|h\\.?264|av1|" +
-                "10bit|10-bit|8bit|web-?dl|webrip|web|bluray|blu-?ray|brrip|bdrip|hdrip|dvdrip|dvdscr|remux|hdtv|" +
-                "aac|ac3|dts|ddp|ddp5\\.?1|dd5\\.?1|dd2\\.?0|eac3|atmos|truehd|flac|hdr|hdr10|hdr10plus|dovi|dv|sdr|" +
-                "msub|msubs|esub|esubs|engsub|engsubs|hardsub|softsub|sub|subs|subbed|yts|rarbg|yify|proper|repack|" +
-                "multi|dual|extended|unrated|imax|amzn|dsnp|atvp|pcok|pmtp|crav|moviesmod|1tamilmv)$",
+        // Truncate at domain release signatures like MoviesFlix.Cc or MoviesMod.org (avoiding standard prepositions like .to or .in)
+        val domainRegex = Regex(
+            "\\b(?:[a-z0-9-]+\\.(?:com|net|org|info|site|xyz|online|club|download|live)\\b|" +
+                "(?:moviesflix|pahe|1tamilmv|tamilmv|tamilblasters|psa|yts|eztv|mkvcage)\\.[a-z0-9]{2,4}\\b|" +
+                "[a-z0-9-]+\\.(?:cc|io|li|to|me|mx|tv|is|pw|cfd)$)",
             RegexOption.IGNORE_CASE
         )
-        val domainTokenRegex = Regex(
-            "^[a-z0-9-]+\\.(?:com|net|org|in|tv|co|uk|us|biz|info|durban|site|me|ru|fi|mx|cc|io)$",
-            RegexOption.IGNORE_CASE
-        )
+        val domainMatch = domainRegex.find(trimmed)
+        val cleanAfter = if (domainMatch != null) trimmed.substring(0, domainMatch.range.first) else trimmed
 
-        val rawTokens = trimmed.split(Regex("[.\\s_]+")).filter { it.isNotBlank() }
+        val rawTokens = cleanAfter.split(Regex("[.\\s_]+")).filter { it.isNotBlank() }
         val titleTokens = mutableListOf<String>()
+
         for (rawToken in rawTokens) {
-            if (rawToken.startsWith("[") || rawToken.startsWith("(") || domainTokenRegex.matches(rawToken)) {
+            if (rawToken.startsWith("[") || rawToken.startsWith("(") || rawToken.startsWith("{")) {
                 break
             }
-            val bare = rawToken.trim('[', ']', '(', ')', '-')
-            if (bare.isEmpty() || stopTagRegex.matches(bare)) {
+            val lower = rawToken.trim('[', ']', '(', ')', '{', '}', '-').lowercase()
+            if (lower.isEmpty()) continue
+
+            // Stop if token is a resolution, codec, language, release group, or TLD
+            if (TITLE_HINT_STOP_WORDS.contains(lower) ||
+                MediaTagExtractor.AUDIO_LANGUAGE_MAP.containsKey(lower) ||
+                lower.matches(Regex("^(?:\\d{3,4}p|\\d+k|\\d+bit)$"))
+            ) {
                 break
             }
+
             titleTokens.add(rawToken)
         }
 
         if (titleTokens.isEmpty()) return ""
 
-        // Drop trailing audio-language-only tokens if followed by nothing (e.g., "Show S01E01 Hindi English")
-        while (titleTokens.isNotEmpty() && MediaTagExtractor.AUDIO_LANGUAGE_MAP.containsKey(titleTokens.last().lowercase())) {
-            val allLangs = titleTokens.all {
-                MediaTagExtractor.AUDIO_LANGUAGE_MAP.containsKey(it.lowercase()) ||
-                    it.lowercase() in setOf("dual", "multi", "audio")
-            }
-            if (allLangs) {
-                return ""
-            }
-            break
+        // If all extracted tokens happen to be language names or qualifiers, reject
+        val allLangsOrQualifiers = titleTokens.all { tok ->
+            val l = tok.lowercase()
+            MediaTagExtractor.AUDIO_LANGUAGE_MAP.containsKey(l) ||
+                TITLE_HINT_STOP_WORDS.contains(l) ||
+                l.matches(Regex("^\\d+$"))
         }
+        if (allLangsOrQualifiers) return ""
 
         return sanitizeFilename(titleTokens.joinToString(" ").trim(' ', '-', '(', ')', '[', ']'))
     }

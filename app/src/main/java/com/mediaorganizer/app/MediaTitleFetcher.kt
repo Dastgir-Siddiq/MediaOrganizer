@@ -7,8 +7,6 @@ import com.mediaorganizer.app.data.RoomJsonConverters
 
 object MediaTitleFetcher {
 
-    const val DEFAULT_TTL_MILLIS = 90L * 24L * 60L * 60L * 1000L // 90 days
-
     interface EpisodeRemoteProvider {
         fun fetchTvMazeSeason(showName: String, season: Int): Map<Int, String>
         fun fetchWikipediaSeason(showName: String, season: Int): Map<Int, String>
@@ -30,59 +28,18 @@ object MediaTitleFetcher {
         episodeNumbers: List<Int> = emptyList(),
         wikiFirst: Boolean = false,
         cacheDao: MetadataCacheDao? = null,
-        ttlMillis: Long = DEFAULT_TTL_MILLIS,
+        ttlMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis(),
         remoteProvider: EpisodeRemoteProvider = defaultRemoteProvider,
         onLog: (String) -> Unit = {}
     ): Map<Int, String> {
-        val normalizedShow = showName.lowercase().trim()
-        val primaryKey = buildCacheKey(normalizedShow, season, wikiFirst)
-        val alternateKey = buildCacheKey(normalizedShow, season, !wikiFirst)
-
-        val cachedEntity = cacheDao?.getShowEpisodes(primaryKey) ?: cacheDao?.getShowEpisodes(alternateKey)
-        val cachedMap = cachedEntity?.let { RoomJsonConverters.decodeEpisodesMap(it.episodesJson) } ?: emptyMap()
-
-        val isCacheFresh = cachedEntity != null && cachedEntity.expiresAt > nowMillis
-        val maxCachedEp = cachedMap.keys.maxOrNull() ?: 0
-        val maxRequestedEp = episodeNumbers.maxOrNull() ?: 0
-        val coversAllOrFullSeason = cachedMap.isNotEmpty() &&
-            (episodeNumbers.isEmpty() || maxCachedEp >= maxRequestedEp)
-
-        if (isCacheFresh && coversAllOrFullSeason) {
-            onLog("📦 Cache hit for $showName Season $season (${cachedMap.size} episodes cached)")
-            return cachedMap
-        }
-
-        val fetched = fetchSeasonFromRemote(
+        return fetchSeasonFromRemote(
             showName = showName,
             season = season,
             wikiFirst = wikiFirst,
             remoteProvider = remoteProvider,
             onLog = onLog
         )
-
-        val merged = mutableMapOf<Int, String>()
-        merged.putAll(cachedMap)
-        merged.putAll(fetched)
-
-        if (fetched.isNotEmpty() && cacheDao != null) {
-            val sourceLabel = if (wikiFirst) "WIKI_FIRST" else "TVMAZE_FIRST"
-            cacheDao.upsertShowEpisodes(
-                CachedShowEpisodesEntity(
-                    cacheKey = primaryKey,
-                    showName = showName,
-                    season = season,
-                    episodesJson = RoomJsonConverters.encodeEpisodesMap(merged),
-                    source = sourceLabel,
-                    fetchedAt = nowMillis,
-                    expiresAt = nowMillis + ttlMillis
-                )
-            )
-        } else if (!isCacheFresh && fetched.isEmpty() && cachedMap.isNotEmpty()) {
-            onLog("📦 Offline fallback: using cached titles for $showName Season $season")
-        }
-
-        return merged
     }
 
     suspend fun getEpisodeTitles(
@@ -91,7 +48,7 @@ object MediaTitleFetcher {
         episodeNumbers: List<Int>,
         wikiFirst: Boolean = false,
         cacheDao: MetadataCacheDao? = null,
-        ttlMillis: Long = DEFAULT_TTL_MILLIS,
+        ttlMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis(),
         remoteProvider: EpisodeRemoteProvider = defaultRemoteProvider,
         onLog: (String) -> Unit = {}
@@ -192,26 +149,21 @@ object MediaTitleFetcher {
                 continue
             }
 
-            if (item.titleHint.isNotBlank()) {
-                if (chosenOffset == 0 && info.directScore >= 0.78 && seasonMap.containsKey(item.episode)) {
-                    resolved[item] = seasonMap[item.episode]!!
-                } else if (info.bestEp != null && info.bestScore >= 0.78 && seasonMap.containsKey(info.bestEp)) {
-                    resolved[item] = seasonMap[info.bestEp]!!
-                } else if (chosenOffset != 0 && seasonMap.containsKey(item.episode + chosenOffset)) {
-                    resolved[item] = seasonMap[item.episode + chosenOffset]!!
-                } else if (seasonMap.containsKey(item.episode) && info.directScore >= 0.30) {
-                    resolved[item] = seasonMap[item.episode]!!
-                } else {
-                    // Filename already carries a clear distinct title that doesn't match the remote numbering:
-                    // preserve the filename's title rather than assigning a mismatched episode title.
-                    resolved[item] = item.titleHint
-                }
+            // 1. If titleHint matched an episode in seasonMap with high confidence (>= 0.78),
+            // and that episode exists in seasonMap, use that matched episode title:
+            val matchedTitle = if (info.bestEp != null && info.bestScore >= 0.78 && seasonMap.containsKey(info.bestEp)) {
+                seasonMap[info.bestEp]
             } else {
                 val targetEp = item.episode + chosenOffset
-                val title = seasonMap[targetEp] ?: seasonMap[item.episode]
-                if (!title.isNullOrBlank()) {
-                    resolved[item] = title
-                }
+                seasonMap[targetEp] ?: seasonMap[item.episode]
+            }
+
+            // 2. If a title was retrieved from TVMaze/Wikipedia, ALWAYS use it!
+            // Only if TVMaze/Wikipedia has no title for this episode, fall back to titleHint (if present).
+            if (!matchedTitle.isNullOrBlank()) {
+                resolved[item] = matchedTitle
+            } else if (item.titleHint.isNotBlank()) {
+                resolved[item] = item.titleHint
             }
         }
         return resolved

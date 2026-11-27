@@ -87,6 +87,52 @@ class EpisodeTitleResolutionTest {
     }
 
     @Test
+    fun resolvesEpisodesWithReleaseTagsAndAudioLanguagesAccurately() {
+        val seasonMap = mapOf(
+            1 to "Sonnie's Edge",
+            2 to "Three Robots",
+            3 to "The Witness",
+            4 to "Suits",
+            5 to "Sucker of Souls",
+            6 to "When the Yogurt Took Over"
+        )
+
+        val files = listOf(
+            "Love.Death.and.Robots.S01E01.Hindi.English.MoviesFlix.Cc.mkv",
+            "Love.Death.and.Robots.S01E02.Hindi.English.MoviesFlix.Cc.mkv",
+            "Love.Death.and.Robots.S01E03.Hindi.English.MoviesFlix.Cc.mkv",
+            "Love.Death.and.Robots.S01E04.Hindi.English.MoviesFlix.Cc.mkv",
+            "Love.Death.and.Robots.S01E05.Hindi.English.MoviesFlix.Cc.mkv",
+            "Love.Death.and.Robots.S01E06.Hindi.English.MoviesFlix.Cc.mkv"
+        )
+
+        val items = files.map { filename ->
+            val info = MediaScanner.classifyTvEpisode("Love Death and Robots", filename)!!
+            assertEquals("", info.titleHint) // Language & site tokens must never be considered title hints
+            MediaItem.TvEpisode(
+                file = File(filename),
+                originalName = filename,
+                showName = info.showName,
+                season = info.season,
+                episode = info.episode,
+                episodeEnd = info.episodeEnd,
+                tag = info.tag,
+                tags = info.tags,
+                titleHint = info.titleHint
+            )
+        }
+
+        val resolved = MediaTitleFetcher.resolveEpisodeTitlesForSeason(items, seasonMap)
+
+        assertEquals("Sonnie's Edge", resolved[items[0]])
+        assertEquals("Three Robots", resolved[items[1]])
+        assertEquals("The Witness", resolved[items[2]])
+        assertEquals("Suits", resolved[items[3]])
+        assertEquals("Sucker of Souls", resolved[items[4]])
+        assertEquals("When the Yogurt Took Over", resolved[items[5]])
+    }
+
+    @Test
     fun parsesModernWikipediaHeadingWrapperAndSeasonColumn() {
         val html = """
             <html><body>

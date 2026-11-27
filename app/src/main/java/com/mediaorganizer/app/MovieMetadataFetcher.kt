@@ -34,37 +34,13 @@ object MovieMetadataFetcher {
         year: String,
         onlineLookupEnabled: Boolean,
         cacheDao: MetadataCacheDao? = null,
-        ttlMillis: Long = MediaTitleFetcher.DEFAULT_TTL_MILLIS,
+        ttlMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis(),
         remoteProvider: MovieRemoteProvider = defaultRemoteProvider,
         onLog: (String) -> Unit = {}
     ): String {
-        val lookupKey = buildLookupKey(parsedTitle, year)
-        val cached = cacheDao?.getMovie(lookupKey)
-
-        if (cached != null && cached.expiresAt > nowMillis) {
-            if (cached.resolvedTitle != parsedTitle) {
-                onLog("📦 Movie cache hit: $parsedTitle → ${cached.resolvedTitle}")
-            }
-            return cached.resolvedTitle
-        }
-
         if (!onlineLookupEnabled) {
-            val resolved = cached?.resolvedTitle ?: parsedTitle
-            if (cacheDao != null && cached == null) {
-                cacheDao.upsertMovie(
-                    CachedMovieEntity(
-                        lookupKey = lookupKey,
-                        queryTitle = parsedTitle,
-                        resolvedTitle = resolved,
-                        year = year,
-                        source = "LOCAL",
-                        fetchedAt = nowMillis,
-                        expiresAt = nowMillis + ttlMillis
-                    )
-                )
-            }
-            return resolved
+            return parsedTitle
         }
 
         val remoteTitle = try {
@@ -75,26 +51,10 @@ object MovieMetadataFetcher {
 
         if (remoteTitle != null) {
             val sanitized = MediaScanner.sanitizeFilename(remoteTitle)
-            cacheDao?.upsertMovie(
-                CachedMovieEntity(
-                    lookupKey = lookupKey,
-                    queryTitle = parsedTitle,
-                    resolvedTitle = sanitized,
-                    year = year,
-                    source = "ITUNES",
-                    fetchedAt = nowMillis,
-                    expiresAt = nowMillis + ttlMillis
-                )
-            )
             if (sanitized != parsedTitle) {
                 onLog("🎬 Movie metadata resolved: $parsedTitle → $sanitized ($year)")
             }
             return sanitized
-        }
-
-        if (cached != null) {
-            onLog("📦 Offline fallback: using cached movie title for $parsedTitle ($year)")
-            return cached.resolvedTitle
         }
 
         return parsedTitle

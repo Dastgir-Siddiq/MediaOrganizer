@@ -41,10 +41,6 @@ object MediaBatchExecutor {
         onProgress: (Float) -> Unit = {},
         onLog: (String) -> Unit = {}
     ): List<ScanPreviewItem> {
-        val db = context?.let { AppDatabase.getInstance(it) }
-        val cacheDao = db?.metadataCacheDao()
-        val ttlMillis = MediaTitleFetcher.DEFAULT_TTL_MILLIS
-
         val previewList = mutableListOf<ScanPreviewItem>()
         val resolvedEpisodeTitles = mutableMapOf<MediaItem.TvEpisode, String>()
 
@@ -73,8 +69,6 @@ object MediaBatchExecutor {
                     season = season,
                     episodeNumbers = sortedEpNums,
                     wikiFirst = config.wikiFirst,
-                    cacheDao = cacheDao,
-                    ttlMillis = ttlMillis,
                     onLog = onLog
                 )
             } catch (e: Exception) {
@@ -101,8 +95,6 @@ object MediaBatchExecutor {
                         parsedTitle = item.movieName,
                         year = item.year,
                         onlineLookupEnabled = config.movieLookupOnline,
-                        cacheDao = cacheDao,
-                        ttlMillis = ttlMillis,
                         onLog = onLog
                     )
                     val destName = NamingTemplateFormatter.formatMovieFilename(
