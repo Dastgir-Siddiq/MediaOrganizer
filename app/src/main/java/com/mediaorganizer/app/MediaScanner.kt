@@ -322,8 +322,8 @@ object MediaScanner {
         "aac", "ac3", "eac3", "dts", "ddp", "atmos", "truehd", "flac", "mp3", "opus", "dd5.1", "ddp5.1", "dd2.0", "ddp2.0",
         "5.1ch", "7.1ch", "dualaudio", "multiaudio",
         // Sources
-        "web-dl", "webdl", "webrip", "bluray", "blu-ray", "brrip", "bdrip", "hdrip", "dvdrip", "remux", "hdtv",
-        "hdcam", "hdts", "hdtc", "cam", "telesync", "dvdscr",
+        "web-dl", "webdl", "webrip", "web-rip", "bluray", "blu-ray", "bluray-rip", "brrip", "bdrip", "hdrip", "dvdrip", "remux", "hdtv",
+        "hdcam", "camrip", "hdts", "hdtc", "hd-tc", "hd-ts", "telesync", "dvdscr", "dvd5", "dvd9", "xvid", "divx",
         // HDR
         "hdr", "hdr10", "hdr10plus", "hdr10+", "dovi", "dv", "sdr",
         // Subtitles
@@ -363,9 +363,17 @@ object MediaScanner {
             val lower = rawToken.trim('[', ']', '(', ')', '{', '}', '-').lowercase()
             if (lower.isEmpty()) continue
 
+            val hyphenParts = if (lower.contains("-")) lower.split("-").filter { it.isNotEmpty() } else emptyList()
+            val isHyphenReleaseTag = hyphenParts.size >= 2 && hyphenParts.all { part ->
+                TITLE_HINT_STOP_WORDS.contains(part) ||
+                    MediaTagExtractor.AUDIO_LANGUAGE_MAP.containsKey(part) ||
+                    part.matches(Regex("^(?:\\d{3,4}p|\\d+k|\\d+bit)$"))
+            }
+
             // Stop if token is a resolution, codec, language, release group, or TLD
             if (TITLE_HINT_STOP_WORDS.contains(lower) ||
                 MediaTagExtractor.AUDIO_LANGUAGE_MAP.containsKey(lower) ||
+                isHyphenReleaseTag ||
                 lower.matches(Regex("^(?:\\d{3,4}p|\\d+k|\\d+bit)$"))
             ) {
                 break

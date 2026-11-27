@@ -34,6 +34,7 @@ data class UndoResult(
 
 object MediaBatchExecutor {
 
+    @Suppress("UNUSED_PARAMETER")
     suspend fun buildPreviewItems(
         rawItems: List<MediaItem>,
         config: AppConfig,
@@ -41,6 +42,10 @@ object MediaBatchExecutor {
         onProgress: (Float) -> Unit = {},
         onLog: (String) -> Unit = {}
     ): List<ScanPreviewItem> {
+        // Ensure every scan performs live online lookups cleanly without stale session state
+        TvMazeApi.clearSessionCache()
+        WikipediaApi.clearSessionCache()
+
         val previewList = mutableListOf<ScanPreviewItem>()
         val resolvedEpisodeTitles = mutableMapOf<MediaItem.TvEpisode, String>()
 
@@ -69,6 +74,7 @@ object MediaBatchExecutor {
                     season = season,
                     episodeNumbers = sortedEpNums,
                     wikiFirst = config.wikiFirst,
+                    itemsInSeason = itemsInSeason,
                     onLog = onLog
                 )
             } catch (e: Exception) {

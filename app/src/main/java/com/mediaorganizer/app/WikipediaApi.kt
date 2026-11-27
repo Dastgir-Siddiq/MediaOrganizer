@@ -18,11 +18,15 @@ object WikipediaApi {
     private const val WIKI_TV_SERIES_URL = "https://en.wikipedia.org/wiki/%s_(TV_series)"
 
     private val TRAILING_YEAR_REGEX = Pattern.compile("\\s+(19|20)\\d{2}$")
-    private val SEASON_HEADING_REGEX = Pattern.compile("Season\\s+(\\d+)", Pattern.CASE_INSENSITIVE)
+    private val SEASON_HEADING_REGEX = Pattern.compile("(?:Season|Volume|Series)\\s+(\\d+)", Pattern.CASE_INSENSITIVE)
     private val FOOTNOTE_SUFFIX_REGEX = Regex("\\[[a-zA-Z0-9]+\\]")
 
-    // Cache: show_name -> {season_num -> {ep_num -> title}}
+    // Session-scoped cache (cleared at the start of each scan batch)
     private val wikiCache = mutableMapOf<String, Map<Int, Map<Int, String>>>()
+
+    fun clearSessionCache() {
+        wikiCache.clear()
+    }
 
     private fun wikiNameVariants(showName: String): List<String> {
         val base = showName.replace(" ", "_")
@@ -34,6 +38,10 @@ object WikipediaApi {
                 variants.add(name)
                 if (!name.endsWith("!")) {
                     variants.add("$name!")
+                }
+                val ampersand = name.replace("_and_", "_%26_", ignoreCase = true)
+                if (ampersand != name) {
+                    variants.add(ampersand)
                 }
             }
         }
@@ -74,14 +82,31 @@ object WikipediaApi {
 
     private fun detectEpisodeColumnIndex(table: Element): Int? {
         val headerRow = table.selectFirst("tr") ?: return null
-        val headers = headerRow.select("th, td").map { it.text().trim().lowercase() }
-        val targets = listOf("no. in season", "no.inseason", "airdate order", "no. overall", "no.overall", "no.")
+        val headers = headerRow.select("th, td").map {
+            it.text().replace(Regex("\\s+"), "").trim().lowercase()
+        }
+        val targets = listOf("no.inseason", "no.involume", "no.inseries", "airdateorder", "no.overall", "no.")
         for (target in targets) {
             for ((idx, h) in headers.withIndex()) {
                 if (h.contains(target) && !h.contains("prod")) {
                     return idx
                 }
             }
+        }
+        return null
+    }
+
+    private fun findSeasonFromPrecedingSiblings(startElement: Element?): Int? {
+        var el = startElement
+        while (el != null) {
+            val headingText = extractHeadingText(el)
+            if (headingText != null) {
+                val matcher = SEASON_HEADING_REGEX.matcher(headingText)
+                if (matcher.find()) {
+                    return matcher.group(1)?.toIntOrNull()
+                }
+            }
+            el = el.previousElementSibling()
         }
         return null
     }
@@ -94,25 +119,16 @@ object WikipediaApi {
             val rows = table.select("tr.vevent, tr.module-episode-list-row")
             if (rows.isEmpty()) continue
 
-            var seasonNum: Int? = null
+            var seasonNum: Int? = findSeasonFromPrecedingSiblings(table.previousElementSibling())
 
-            var prevElement = table.previousElementSibling()
-            while (prevElement != null) {
-                val headingText = extractHeadingText(prevElement)
-                if (headingText != null) {
-                    val matcher = SEASON_HEADING_REGEX.matcher(headingText)
-                    if (matcher.find()) {
-                        seasonNum = matcher.group(1)?.toIntOrNull()
-                        break
-                    }
-                }
-                prevElement = prevElement.previousElementSibling()
+            if (seasonNum == null) {
+                seasonNum = findSeasonFromPrecedingSiblings(table.parent()?.previousElementSibling())
             }
 
             if (seasonNum == null) {
                 val h1 = doc.selectFirst("h1")
                 if (h1 != null) {
-                    val m = Pattern.compile("season\\s+(\\d+)", Pattern.CASE_INSENSITIVE).matcher(h1.text())
+                    val m = SEASON_HEADING_REGEX.matcher(h1.text())
                     if (m.find()) {
                         seasonNum = m.group(1)?.toIntOrNull()
                     }
@@ -187,6 +203,10 @@ object WikipediaApi {
         val finalData = allSeasonData ?: emptyMap()
         wikiCache[normalizedShow] = finalData
         return finalData
+    }
+
+    fun getAllSeasonsFromWikipedia(show: String): Map<Int, Map<Int, String>> {
+        return fetchWikiSeasonData(show)
     }
 
     fun getSeasonEpisodesFromWikipedia(show: String, season: Int): Map<Int, String> {

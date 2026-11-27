@@ -21,10 +21,14 @@ object TvMazeApi {
 
     private val TRAILING_YEAR_REGEX = Pattern.compile("\\s+((?:19|20)\\d{2})$")
 
-    // Cache: show_name -> show_id
+    // Session-scoped caches (cleared at the start of each scan batch)
     private val showIdCache = mutableMapOf<String, Int?>()
-    // Cache: show_name -> {(season, number) -> title}
     private val tvmazeEpisodesCache = mutableMapOf<String, Map<Pair<Int, Int>, String>>()
+
+    fun clearSessionCache() {
+        showIdCache.clear()
+        tvmazeEpisodesCache.clear()
+    }
 
     private fun <T> retryRequest(maxRetries: Int = 3, backoffMillis: Long = 1500, block: () -> T): T {
         var lastErr: Exception? = null
@@ -170,17 +174,7 @@ object TvMazeApi {
         return null
     }
 
-    private fun fetchTvMazeEpisodes(show: String): Map<Pair<Int, Int>, String> {
-        val normalized = show.lowercase().trim()
-        if (tvmazeEpisodesCache.containsKey(normalized)) {
-            return tvmazeEpisodesCache[normalized]!!
-        }
-
-        val showId = findShowId(show) ?: run {
-            tvmazeEpisodesCache[normalized] = emptyMap()
-            return emptyMap()
-        }
-
+    private fun fetchEpisodesByShowId(showId: Int): Map<Pair<Int, Int>, String> {
         val episodesUrl = String.format(TVMAZE_EPISODES_URL, showId)
         val request = Request.Builder()
             .url(episodesUrl)
@@ -206,9 +200,87 @@ object TvMazeApi {
                 epLookup[Pair(s, n)] = name
             }
         }
+        return epLookup
+    }
 
+    private fun fetchTvMazeEpisodes(show: String): Map<Pair<Int, Int>, String> {
+        val normalized = show.lowercase().trim()
+        if (tvmazeEpisodesCache.containsKey(normalized)) {
+            return tvmazeEpisodesCache[normalized]!!
+        }
+
+        val showId = findShowId(show) ?: run {
+            tvmazeEpisodesCache[normalized] = emptyMap()
+            return emptyMap()
+        }
+
+        val epLookup = fetchEpisodesByShowId(showId)
         tvmazeEpisodesCache[normalized] = epLookup
         return epLookup
+    }
+
+    private fun groupBySeason(epLookup: Map<Pair<Int, Int>, String>): Map<Int, Map<Int, String>> {
+        if (epLookup.isEmpty()) return emptyMap()
+        val grouped = mutableMapOf<Int, MutableMap<Int, String>>()
+        for ((key, title) in epLookup) {
+            grouped.getOrPut(key.first) { mutableMapOf() }[key.second] = title
+        }
+        return grouped
+    }
+
+    fun getAllSeasonsFromTvMaze(show: String): Map<Int, Map<Int, String>> {
+        return groupBySeason(fetchTvMazeEpisodes(show))
+    }
+
+    /**
+     * Searches TVMaze for alternative shows matching [show] (e.g. UK vs US adaptations)
+     * when the default show result did not match any episode title hints.
+     */
+    fun searchCandidateShowSeasonsFromTvMaze(show: String, limit: Int = 4): List<Pair<String, Map<Int, Map<Int, String>>>> {
+        val stripped = TRAILING_YEAR_REGEX.matcher(show).replaceAll("").trim().ifEmpty { show }
+        val encoded = URLEncoder.encode(stripped, "UTF-8")
+        val url = String.format(TVMAZE_MULTI_SEARCH_URL, encoded)
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+
+        val primaryId = findShowId(show)
+        val results: List<Map<String, Any>> = try {
+            retryRequest {
+                client.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use emptyList()
+                    val bodyString = response.body?.string() ?: return@use emptyList()
+                    val listType = object : TypeToken<List<Map<String, Any>>>() {}.type
+                    gson.fromJson(bodyString, listType)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        val candidates = mutableListOf<Pair<String, Map<Int, Map<Int, String>>>>()
+        val seenIds = mutableSetOf<Int>()
+        if (primaryId != null) seenIds.add(primaryId)
+
+        for (entry in results) {
+            if (candidates.size >= limit) break
+            val showObj = entry["show"] as? Map<*, *> ?: continue
+            val id = (showObj["id"] as? Double)?.toInt() ?: continue
+            if (!seenIds.add(id)) continue
+            val name = showObj["name"] as? String ?: continue
+            val epLookup = try {
+                fetchEpisodesByShowId(id)
+            } catch (_: Exception) {
+                emptyMap()
+            }
+            val seasons = groupBySeason(epLookup)
+            if (seasons.isNotEmpty()) {
+                candidates.add(name to seasons)
+            }
+        }
+        return candidates
     }
 
     fun getSeasonEpisodesFromTvMaze(show: String, season: Int): Map<Int, String> {
