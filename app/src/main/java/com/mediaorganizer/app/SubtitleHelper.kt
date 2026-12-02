@@ -78,13 +78,17 @@ object SubtitleHelper {
         "fas" to "fa", "per" to "fa", "persian" to "fa"
     )
 
+    private val SUBTITLE_MODIFIERS = setOf(
+        "forced", "sdh", "cc", "hi", "default", "signs", "commentary", "full", "foreign", "dubtitle"
+    )
+
     private val EPISODE_PATTERN = Pattern.compile("(S(\\d{1,2})E)(\\d{1,2})(?:(?:-?E|-)\\s*(\\d{1,2}))?", Pattern.CASE_INSENSITIVE)
     private val EPISODE_ALT_PATTERN = Pattern.compile("\\b(?:s|season\\s*)?(\\d{1,2})[xX](\\d{1,2})\\b", Pattern.CASE_INSENSITIVE)
 
     fun extractSubtitleLanguage(filename: String): String? {
-        val nameWithoutExt = filename.substringBeforeLast(".")
+        val nameWithoutExt = ImdbTagHelper.stripImdbTags(filename.substringBeforeLast("."))
         val tokens = nameWithoutExt.lowercase().split(Regex("[._\\-\\s]+")).filter { it.isNotEmpty() }
-        
+
         val lastTokens = tokens.takeLast(3).reversed()
         for (token in lastTokens) {
             if (token in LANGUAGE_CODES) {
@@ -94,8 +98,46 @@ object SubtitleHelper {
         return null
     }
 
+    /**
+     * Extracts normalized subtitle language and trailing modifier suffix (e.g. `.en.forced`, `.en.sdh`, `.forced`).
+     * Walks only the trailing tokens after the base stem so title words are never consumed.
+     */
+    fun extractSubtitleSuffix(filename: String): String {
+        val nameWithoutExt = ImdbTagHelper.stripImdbTags(filename.substringBeforeLast("."))
+        val tokens = nameWithoutExt.lowercase().split(Regex("[._\\-\\s]+")).filter { it.isNotEmpty() }
+        if (tokens.size <= 1) return ""
+
+        val collected = mutableListOf<String>()
+        var idx = tokens.lastIndex
+        val stopAt = (tokens.size - 3).coerceAtLeast(1)
+
+        while (idx >= stopAt) {
+            val tok = tokens[idx]
+            when {
+                tok in SUBTITLE_MODIFIERS && tok != "hi" -> {
+                    collected.add(0, tok)
+                    idx--
+                }
+                tok == "hi" -> {
+                    // "hi" immediately before/at end: if preceded by another language (e.g. .en.hi.srt), it means Hearing Impaired modifier;
+                    // if standalone (.hi.srt), it means Hindi language code.
+                    collected.add(0, "hi")
+                    idx--
+                }
+                tok in LANGUAGE_CODES -> {
+                    collected.add(0, LANGUAGE_CANONICAL[tok] ?: tok.take(2))
+                    idx--
+                }
+                else -> break
+            }
+        }
+
+        if (collected.isEmpty()) return ""
+        return "." + collected.joinToString(".")
+    }
+
     private fun subtitleStemVariants(filename: String): Set<String> {
-        val stem = filename.substringBeforeLast(".").lowercase()
+        val stem = ImdbTagHelper.stripImdbTags(filename.substringBeforeLast(".")).lowercase()
         val variants = mutableSetOf(stem)
         var current = stem
         
@@ -108,23 +150,27 @@ object SubtitleHelper {
         }
 
         val langsEscaped = LANGUAGE_CODES.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+        val modsEscaped = SUBTITLE_MODIFIERS.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
 
-        val variantsCopy = variants.toList()
-        for (value in variantsCopy) {
-            val reduced = value.replace(Regex("[._\\-\\s]+(?:$langsEscaped)$", RegexOption.IGNORE_CASE), "")
-            if (reduced != value) variants.add(reduced)
-        }
+        // Repeatedly peel off trailing modifiers & language tags (e.g. ".en.forced.2" -> ".en.forced" -> ".en" -> "")
+        var frontier = variants.toList()
+        repeat(3) {
+            val next = mutableListOf<String>()
+            for (value in frontier) {
+                val modReduced = value.replace(Regex("[._\\-\\s]+(?:$modsEscaped)$", RegexOption.IGNORE_CASE), "")
+                if (modReduced != value && variants.add(modReduced)) next.add(modReduced)
 
-        for (value in variantsCopy) {
-            val reduced = value.replace(Regex("[._\\-\\s]+(?:$langsEscaped)[._\\-\\s]+\\d+$", RegexOption.IGNORE_CASE), "")
-            if (reduced != value) variants.add(reduced)
+                val langReduced = value.replace(Regex("[._\\-\\s]+(?:$langsEscaped)$", RegexOption.IGNORE_CASE), "")
+                if (langReduced != value && variants.add(langReduced)) next.add(langReduced)
+            }
+            frontier = next
         }
 
         return variants.filter { it.isNotEmpty() }.toSet()
     }
 
     private fun normalizedMediaStem(filename: String): String {
-        var stem = filename.substringBeforeLast(".").lowercase()
+        var stem = ImdbTagHelper.stripImdbTags(filename.substringBeforeLast(".")).lowercase()
         stem = stem.replace(Regex("[._\\-\\s]+"), " ")
         return stem.replace(Regex("\\s+"), " ").trim()
     }
@@ -157,7 +203,7 @@ object SubtitleHelper {
         val videoName = videoFile.name
         val subName = subtitleFile.name
 
-        val videoStem = videoName.substringBeforeLast(".").lowercase()
+        val videoStem = ImdbTagHelper.stripImdbTags(videoName.substringBeforeLast(".")).lowercase()
         val subVariants = subtitleStemVariants(subName)
         val vNorm = normalizedMediaStem(videoName)
 
@@ -167,8 +213,10 @@ object SubtitleHelper {
         } else {
             var sNorm = normalizedMediaStem(subName)
             val langsEscaped = LANGUAGE_CODES.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
-            sNorm = sNorm.replace(Regex("\\s+(?:$langsEscaped)$", RegexOption.IGNORE_CASE), "")
-            sNorm = sNorm.replace(Regex("\\s+\\d+$"), "")
+            val modsEscaped = SUBTITLE_MODIFIERS.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+            repeat(3) {
+                sNorm = sNorm.replace(Regex("\\s+(?:$modsEscaped|$langsEscaped|\\d+)$", RegexOption.IGNORE_CASE), "")
+            }
 
             if (sNorm == vNorm) {
                 score = 900
@@ -285,15 +333,15 @@ object SubtitleHelper {
     fun subtitleDestinationName(baseStem: String, subtitlePath: String, usedNames: Set<String>): String {
         val used = usedNames.map { it.lowercase() }.toSet()
         val ext = "." + subtitlePath.substringAfterLast(".", "")
-        val lang = extractSubtitleLanguage(File(subtitlePath).name)
+        val suffix = extractSubtitleSuffix(File(subtitlePath).name)
 
-        if (lang != null) {
-            var candidate = "$baseStem.$lang$ext"
+        if (suffix.isNotEmpty()) {
+            var candidate = "$baseStem$suffix$ext"
             if (candidate.lowercase() !in used) return candidate
 
             var counter = 2
             while (true) {
-                candidate = "$baseStem.$lang.$counter$ext"
+                candidate = "$baseStem$suffix.$counter$ext"
                 if (candidate.lowercase() !in used) return candidate
                 counter++
             }

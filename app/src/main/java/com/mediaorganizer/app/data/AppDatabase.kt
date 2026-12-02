@@ -130,6 +130,40 @@ data class CachedMovieEntity(
     val expiresAt: Long
 )
 
+@Entity(tableName = "imdb_id_cache")
+data class ImdbIdCacheEntity(
+    @PrimaryKey val lookupKey: String,
+    val mediaType: String, // "MOVIE" or "SERIES"
+    val imdbId: String,
+    val resolvedTitle: String,
+    val year: String,
+    val source: String,
+    val fetchedAt: Long,
+    val expiresAt: Long
+)
+
+@Entity(tableName = "imdb_movie_ratings")
+data class ImdbMovieRatingEntity(
+    @PrimaryKey val imdbId: String,
+    val rating: Double,
+    val source: String,
+    val fetchedAt: Long,
+    val expiresAt: Long
+)
+
+@Entity(tableName = "imdb_season_ratings")
+data class ImdbSeasonRatingEntity(
+    @PrimaryKey val cacheKey: String, // "$imdbId|$season"
+    val imdbId: String,
+    val season: Int,
+    val overallSeriesRating: Double?,
+    val seasonRating: Double?,
+    val episodeRatingsJson: String,
+    val source: String,
+    val fetchedAt: Long,
+    val expiresAt: Long
+)
+
 @Dao
 interface TransactionDao {
     @Insert
@@ -250,6 +284,36 @@ interface MetadataCacheDao {
     suspend fun clearAllMovies()
 }
 
+@Dao
+interface ImdbCacheDao {
+    @Query("SELECT * FROM imdb_id_cache WHERE lookupKey = :lookupKey LIMIT 1")
+    suspend fun getImdbId(lookupKey: String): ImdbIdCacheEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertImdbId(entity: ImdbIdCacheEntity)
+
+    @Query("SELECT * FROM imdb_movie_ratings WHERE imdbId = :imdbId LIMIT 1")
+    suspend fun getMovieRating(imdbId: String): ImdbMovieRatingEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMovieRating(entity: ImdbMovieRatingEntity)
+
+    @Query("SELECT * FROM imdb_season_ratings WHERE cacheKey = :cacheKey LIMIT 1")
+    suspend fun getSeasonRating(cacheKey: String): ImdbSeasonRatingEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSeasonRating(entity: ImdbSeasonRatingEntity)
+
+    @Query("DELETE FROM imdb_id_cache")
+    suspend fun clearIds()
+
+    @Query("DELETE FROM imdb_movie_ratings")
+    suspend fun clearMovieRatings()
+
+    @Query("DELETE FROM imdb_season_ratings")
+    suspend fun clearSeasonRatings()
+}
+
 object RoomJsonConverters {
     private val gson = Gson()
 
@@ -284,6 +348,25 @@ object RoomJsonConverters {
             emptyMap()
         }
     }
+
+    fun encodeEpisodeRatingsMap(ratings: Map<Int, Double>): String {
+        val stringKeyMap = ratings.entries.associate { it.key.toString() to it.value }
+        return gson.toJson(stringKeyMap)
+    }
+
+    fun decodeEpisodeRatingsMap(json: String): Map<Int, Double> {
+        if (json.isBlank()) return emptyMap()
+        return try {
+            val type = object : TypeToken<Map<String, Double>>() {}.type
+            val raw: Map<String, Double> = gson.fromJson(json, type) ?: emptyMap()
+            raw.entries.mapNotNull { (k, v) ->
+                val epNum = k.toIntOrNull()
+                if (epNum != null && v > 0.0) epNum to v else null
+            }.toMap()
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
 }
 
 @Database(
@@ -293,15 +376,19 @@ object RoomJsonConverters {
         CleanupBatchEntity::class,
         CleanupRecordEntity::class,
         CachedShowEpisodesEntity::class,
-        CachedMovieEntity::class
+        CachedMovieEntity::class,
+        ImdbIdCacheEntity::class,
+        ImdbMovieRatingEntity::class,
+        ImdbSeasonRatingEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun transactionDao(): TransactionDao
     abstract fun cleanupDao(): CleanupDao
     abstract fun metadataCacheDao(): MetadataCacheDao
+    abstract fun imdbCacheDao(): ImdbCacheDao
 
     companion object {
         @Volatile
@@ -347,6 +434,54 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `imdb_id_cache` (
+                        `lookupKey` TEXT NOT NULL,
+                        `mediaType` TEXT NOT NULL,
+                        `imdbId` TEXT NOT NULL,
+                        `resolvedTitle` TEXT NOT NULL,
+                        `year` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `fetchedAt` INTEGER NOT NULL,
+                        `expiresAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`lookupKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `imdb_movie_ratings` (
+                        `imdbId` TEXT NOT NULL,
+                        `rating` REAL NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `fetchedAt` INTEGER NOT NULL,
+                        `expiresAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`imdbId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `imdb_season_ratings` (
+                        `cacheKey` TEXT NOT NULL,
+                        `imdbId` TEXT NOT NULL,
+                        `season` IntValuePlaceholder,
+                        `overallSeriesRating` REAL,
+                        `seasonRating` REAL,
+                        `episodeRatingsJson` TEXT NOT NULL,
+                        `source` TEXT NOT NULL,
+                        `fetchedAt` INTEGER NOT NULL,
+                        `expiresAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`cacheKey`)
+                    )
+                    """.trimIndent().replace("IntValuePlaceholder", "INTEGER NOT NULL")
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -354,7 +489,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "media_organizer.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

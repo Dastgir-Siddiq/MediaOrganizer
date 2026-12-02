@@ -34,4 +34,5 @@
     <string name="source_directory">மூல கோப்பகம்</string>
     <string name="movies_target">திரைப்படங்கள் இலக்கு</string>
     <string name="tv_series_target">டிவி தொடர் இலக்கு</string>
+    <string name="qs_tile_scan">மீடியா ஸ்கேன்</string>
 </resources>

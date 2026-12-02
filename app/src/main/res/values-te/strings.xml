@@ -34,4 +34,5 @@
     <string name="source_directory">మూల డైరెక్టరీ</string>
     <string name="movies_target">సినిమాల లక్ష్యం</string>
     <string name="tv_series_target">టీవీ సిరీస్ లక్ష్యం</string>
+    <string name="qs_tile_scan">మీడియా స్కాన్</string>
 </resources>

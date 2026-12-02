@@ -17,7 +17,15 @@ data class ConfigBackupPayload(
     val watchdogEnabled: Boolean? = null,
     val watchdogIntervalHours: Int? = null,
     val watchdogRequireCharging: Boolean? = null,
-    val watchdogRequireIdle: Boolean? = null
+    val watchdogRequireIdle: Boolean? = null,
+    val moviesRatingEnabled: Boolean? = null,
+    val tvSeasonRatingEnabled: Boolean? = null,
+    val tvEpisodeRatingEnabled: Boolean? = null,
+    val alignRatingsColumn: Boolean? = null,
+    val alignmentMode: String? = null,
+    val ratingColumnGap: Int? = null,
+    val imdbBadgePattern: String? = null,
+    val omdbApiKey: String? = null
 )
 
 object ConfigBackupManager {
@@ -39,7 +47,15 @@ object ConfigBackupManager {
             watchdogEnabled = config.watchdogEnabled,
             watchdogIntervalHours = config.watchdogIntervalHours,
             watchdogRequireCharging = config.watchdogRequireCharging,
-            watchdogRequireIdle = config.watchdogRequireIdle
+            watchdogRequireIdle = config.watchdogRequireIdle,
+            moviesRatingEnabled = config.moviesRatingEnabled,
+            tvSeasonRatingEnabled = config.tvSeasonRatingEnabled,
+            tvEpisodeRatingEnabled = config.tvEpisodeRatingEnabled,
+            alignRatingsColumn = config.alignRatingsColumn,
+            alignmentMode = config.alignmentMode.name,
+            ratingColumnGap = config.ratingColumnGap,
+            imdbBadgePattern = config.imdbBadgePattern,
+            omdbApiKey = config.omdbApiKey
         )
         return gson.toJson(payload)
     }
@@ -76,7 +92,15 @@ object ConfigBackupManager {
             watchdogEnabled = payload.watchdogEnabled ?: current.watchdogEnabled,
             watchdogIntervalHours = payload.watchdogIntervalHours?.coerceAtLeast(0) ?: current.watchdogIntervalHours,
             watchdogRequireCharging = payload.watchdogRequireCharging ?: current.watchdogRequireCharging,
-            watchdogRequireIdle = payload.watchdogRequireIdle ?: current.watchdogRequireIdle
+            watchdogRequireIdle = payload.watchdogRequireIdle ?: current.watchdogRequireIdle,
+            moviesRatingEnabled = payload.moviesRatingEnabled ?: current.moviesRatingEnabled,
+            tvSeasonRatingEnabled = payload.tvSeasonRatingEnabled ?: current.tvSeasonRatingEnabled,
+            tvEpisodeRatingEnabled = payload.tvEpisodeRatingEnabled ?: current.tvEpisodeRatingEnabled,
+            alignRatingsColumn = payload.alignRatingsColumn ?: current.alignRatingsColumn,
+            alignmentMode = payload.alignmentMode?.let { AlignmentMode.fromString(it) } ?: current.alignmentMode,
+            ratingColumnGap = payload.ratingColumnGap?.coerceIn(1, 24) ?: current.ratingColumnGap,
+            imdbBadgePattern = payload.imdbBadgePattern?.takeIf { it.isNotBlank() } ?: current.imdbBadgePattern,
+            omdbApiKey = payload.omdbApiKey ?: current.omdbApiKey
         )
     }
 }

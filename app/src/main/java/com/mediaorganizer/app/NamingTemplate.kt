@@ -144,12 +144,13 @@ object MediaTagExtractor {
     )
 
     fun extract(nameWithoutExt: String): MediaTags {
-        val searchText = nameWithoutExt.replace("_", " ")
+        val cleanName = ImdbTagHelper.stripImdbTags(nameWithoutExt)
+        val searchText = cleanName.replace("_", " ")
 
         val resolution = firstMatch(searchText, RESOLUTION_PATTERNS)
         val codec = firstMatch(searchText, CODEC_PATTERNS)
         val audio = extractAudio(searchText)
-        val audioLanguages = extractAudioLanguages(nameWithoutExt)
+        val audioLanguages = extractAudioLanguages(cleanName)
         val source = firstMatch(searchText, SOURCE_PATTERNS)
         val hdr = firstMatch(searchText, HDR_PATTERNS)
         val edition = firstMatch(searchText, EDITION_PATTERNS)
@@ -286,16 +287,16 @@ object NamingTemplateFormatter {
         "{resolution}", "{codec}", "{audio}", "{audio_languages}", "{source}", "{hdr}", "{edition}"
     )
 
-    fun formatMovieFilename(
+    fun formatMovieBaseStem(
         template: String,
         movieName: String,
         year: String,
-        tags: MediaTags,
-        ext: String
+        tags: MediaTags
     ): String {
         val effectiveTemplate = template.ifBlank { DEFAULT_MOVIE_TEMPLATE }
+        val cleanMovieName = ImdbTagHelper.stripImdbTags(movieName)
         val values = mapOf(
-            "{title}" to movieName,
+            "{title}" to cleanMovieName,
             "{year}" to year,
             "{resolution}" to tags.resolution,
             "{codec}" to tags.codec,
@@ -313,11 +314,21 @@ object NamingTemplateFormatter {
         if (stem.isBlank()) {
             stem = applyReplacements(DEFAULT_MOVIE_TEMPLATE, values)
         }
-        val safeStem = MediaScanner.sanitizeFilename(stem)
+        return MediaScanner.sanitizeFilename(stem)
+    }
+
+    fun formatMovieFilename(
+        template: String,
+        movieName: String,
+        year: String,
+        tags: MediaTags,
+        ext: String
+    ): String {
+        val safeStem = formatMovieBaseStem(template, movieName, year, tags)
         return if (ext.isNotBlank()) "$safeStem.$ext" else safeStem
     }
 
-    fun formatTvEpisodeFilename(
+    fun formatTvEpisodeBaseStem(
         template: String,
         showName: String,
         season: Int,
@@ -325,10 +336,11 @@ object NamingTemplateFormatter {
         episodeEnd: Int?,
         tag: String,
         episodeTitle: String?,
-        tags: MediaTags,
-        ext: String
+        tags: MediaTags
     ): String {
         val effectiveTemplate = template.ifBlank { DEFAULT_TV_TEMPLATE }
+        val cleanShowName = ImdbTagHelper.stripImdbTags(showName)
+        val cleanEpisodeTitle = episodeTitle?.let { ImdbTagHelper.stripImdbTags(it) } ?: ""
         val seasonStr = String.format("%02d", season)
         val episodeStr = if (episodeEnd != null) {
             String.format("%02d-E%02d", episode, episodeEnd)
@@ -337,12 +349,12 @@ object NamingTemplateFormatter {
         }
 
         val values = mapOf(
-            "{show}" to showName,
+            "{show}" to cleanShowName,
             "{tag}" to tag,
             "{sxe}" to tag,
             "{season}" to seasonStr,
             "{episode}" to episodeStr,
-            "{episode_title}" to (episodeTitle ?: ""),
+            "{episode_title}" to cleanEpisodeTitle,
             "{resolution}" to tags.resolution,
             "{codec}" to tags.codec,
             "{audio}" to tags.audio,
@@ -359,7 +371,21 @@ object NamingTemplateFormatter {
         if (stem.isBlank()) {
             stem = applyReplacements(DEFAULT_TV_TEMPLATE, values)
         }
-        val safeStem = MediaScanner.sanitizeFilename(stem)
+        return MediaScanner.sanitizeFilename(stem)
+    }
+
+    fun formatTvEpisodeFilename(
+        template: String,
+        showName: String,
+        season: Int,
+        episode: Int,
+        episodeEnd: Int?,
+        tag: String,
+        episodeTitle: String?,
+        tags: MediaTags,
+        ext: String
+    ): String {
+        val safeStem = formatTvEpisodeBaseStem(template, showName, season, episode, episodeEnd, tag, episodeTitle, tags)
         return if (ext.isNotBlank()) "$safeStem.$ext" else safeStem
     }
 

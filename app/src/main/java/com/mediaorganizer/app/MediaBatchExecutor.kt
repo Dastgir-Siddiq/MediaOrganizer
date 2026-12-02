@@ -3,6 +3,7 @@ package com.mediaorganizer.app
 import android.content.Context
 import com.mediaorganizer.app.MediaScanner.MediaItem
 import com.mediaorganizer.app.data.AppDatabase
+import com.mediaorganizer.app.data.ImdbCacheDao
 import com.mediaorganizer.app.data.MovedFileRecordEntity
 import com.mediaorganizer.app.data.OrganizeBatchEntity
 import com.mediaorganizer.app.data.RoomJsonConverters
@@ -34,20 +35,90 @@ data class UndoResult(
 
 object MediaBatchExecutor {
 
-    @Suppress("UNUSED_PARAMETER")
+    private data class DraftItem(
+        val mediaItem: MediaItem,
+        val folderKey: String,
+        val targetDir: File,
+        val searchDirsForExisting: List<File>,
+        val cleanBaseStem: String,
+        val rating: Double?,
+        val badge: String?,
+        val seasonRating: Double?,
+        val seasonFolderName: String?,
+        val ext: String
+    )
+
+    private data class ExistingFolderVideo(
+        val file: File,
+        val cleanBaseStem: String,
+        val badge: String?
+    )
+
+    private fun canonicalSafe(file: File): String {
+        return try {
+            file.canonicalPath
+        } catch (_: Exception) {
+            file.absolutePath
+        }
+    }
+
+    internal fun findMatchingSeasonFolders(showFolder: File, season: Int): List<File> {
+        if (!showFolder.exists() || !showFolder.isDirectory) return emptyList()
+        return showFolder.listFiles { d ->
+            d.isDirectory && ImdbTagHelper.isSeasonFolderMatching(d.name, season)
+        }?.toList() ?: emptyList()
+    }
+
+    private fun extractExistingVideosForPass1(
+        dirs: List<File>,
+        excludedCanonicalPaths: Set<String>,
+        ratingEnabled: Boolean,
+        badgePattern: String
+    ): List<ExistingFolderVideo> {
+        val seen = mutableSetOf<String>()
+        val results = mutableListOf<ExistingFolderVideo>()
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            val files = dir.listFiles { f -> MediaScanner.isVideoFile(f) } ?: continue
+            for (file in files) {
+                val canon = canonicalSafe(file)
+                if (canon in excludedCanonicalPaths || !seen.add(canon)) continue
+                val rawStem = file.nameWithoutExtension
+                val cleanBase = ImdbTagHelper.stripImdbTags(rawStem).trimEnd()
+                val badge = if (ratingEnabled) {
+                    val existingNumeric = ImdbTagHelper.extractExistingImdbRatingValue(rawStem)
+                    if (existingNumeric != null) {
+                        ImdbTagHelper.formatBadge(existingNumeric, badgePattern)
+                    } else {
+                        ImdbTagHelper.extractExistingImdbBadge(rawStem)
+                    }
+                } else {
+                    null
+                }
+                results.add(ExistingFolderVideo(file = file, cleanBaseStem = cleanBase, badge = badge))
+            }
+        }
+        return results
+    }
+
     suspend fun buildPreviewItems(
         rawItems: List<MediaItem>,
         config: AppConfig,
         context: Context? = null,
         onProgress: (Float) -> Unit = {},
-        onLog: (String) -> Unit = {}
+        onLog: (String) -> Unit = {},
+        imdbRemoteClient: ImdbRemoteClient = OkHttpImdbRemoteClient,
+        datasetQueryFn: ((File, DatasetLookupRequest, (String) -> Unit) -> DatasetLookupResult)? = null,
+        widthMeasurer: TextWidthMeasurer? = null,
+        imdbCacheDaoOverride: ImdbCacheDao? = null,
+        cacheDirOverride: File? = null
     ): List<ScanPreviewItem> {
-        // Ensure every scan performs live online lookups cleanly without stale session state
+        // Ensure every scan performs live TV title lookups without stale session state
         TvMazeApi.clearSessionCache()
         WikipediaApi.clearSessionCache()
 
-        val previewList = mutableListOf<ScanPreviewItem>()
         val resolvedEpisodeTitles = mutableMapOf<MediaItem.TvEpisode, String>()
+        val tvMazeImdbHints = mutableMapOf<String, String>()
 
         val tvItems = rawItems.filterIsInstance<MediaItem.TvEpisode>()
         val tvGroups = tvItems.groupBy { Pair(it.showName, it.season) }
@@ -82,6 +153,10 @@ object MediaBatchExecutor {
                 emptyMap()
             }
 
+            TvMazeApi.getCachedImdbId(showName)?.let { imdbHint ->
+                tvMazeImdbHints[showName] = imdbHint
+            }
+
             val groupResolved = MediaTitleFetcher.resolveEpisodeTitlesForSeason(
                 itemsInSeason = itemsInSeason,
                 seasonMap = seasonMap,
@@ -90,79 +165,251 @@ object MediaBatchExecutor {
             resolvedEpisodeTitles.putAll(groupResolved)
 
             groupIdx++
-            onProgress(0.3f + (groupIdx.toFloat() / totalGroups.toFloat()) * 0.5f)
+            onProgress(0.3f + (groupIdx.toFloat() / totalGroups.toFloat()) * 0.35f)
         }
 
-        for ((idx, item) in rawItems.withIndex()) {
+        // Resolve movie display titles
+        val movieResolvedTitles = mutableMapOf<MediaItem.Movie, String>()
+        for (item in rawItems) {
+            if (item is MediaItem.Movie) {
+                movieResolvedTitles[item] = MovieMetadataFetcher.resolveMovieTitle(
+                    parsedTitle = item.movieName,
+                    year = item.year,
+                    onlineLookupEnabled = config.movieLookupOnline,
+                    onLog = onLog
+                )
+            }
+        }
+
+        onProgress(0.7f)
+
+        // Resolve IMDb ratings cleanly in a single batched IO + dataset pass
+        val movieRatingQueries = rawItems.filterIsInstance<MediaItem.Movie>().map { item ->
+            (movieResolvedTitles[item] ?: item.movieName) to item.year
+        }
+        val tvSeasonQueries = tvGroups.keys.toList()
+
+        val cacheDao = imdbCacheDaoOverride ?: context?.let { AppDatabase.getInstance(it).imdbCacheDao() }
+        val effectiveCacheDir = cacheDirOverride ?: context?.cacheDir
+
+        val batchRatings = if (config.moviesRatingEnabled || config.tvSeasonRatingEnabled || config.tvEpisodeRatingEnabled) {
+            onLog("⭐ Fetching IMDb ratings (datasets + multi-layer fallbacks)...")
+            ImdbRatingRepository.resolveBatchRatings(
+                movies = movieRatingQueries,
+                tvSeasons = tvSeasonQueries,
+                config = config,
+                cacheDir = effectiveCacheDir,
+                cacheDao = cacheDao,
+                tvMazeImdbHints = tvMazeImdbHints,
+                remoteClient = imdbRemoteClient,
+                datasetQueryFn = datasetQueryFn,
+                onLog = onLog
+            )
+        } else {
+            BatchImdbRatings()
+        }
+
+        onProgress(0.85f)
+
+        // Pass 1 Preparation: Assemble draft entries per logical destination folder
+        val drafts = mutableListOf<DraftItem>()
+        val allIncomingCanonicalPaths = rawItems.map { canonicalSafe(it.file) }.toSet()
+
+        for (item in rawItems) {
             when (item) {
                 is MediaItem.Movie -> {
-                    val ext = item.file.extension
-                    val resolvedTitle = MovieMetadataFetcher.resolveMovieTitle(
-                        parsedTitle = item.movieName,
-                        year = item.year,
-                        onlineLookupEnabled = config.movieLookupOnline,
-                        onLog = onLog
-                    )
-                    val destName = NamingTemplateFormatter.formatMovieFilename(
+                    val resolvedTitle = movieResolvedTitles[item] ?: item.movieName
+                    val baseStem = NamingTemplateFormatter.formatMovieBaseStem(
                         template = config.movieTemplate,
                         movieName = resolvedTitle,
                         year = item.year,
-                        tags = item.tags,
-                        ext = ext
+                        tags = item.tags
                     )
-                    val destPath = File(config.movieDir, destName).absolutePath
-                    previewList.add(
-                        ScanPreviewItem(
+                    val mKey = ImdbRatingRepository.movieKey(resolvedTitle, item.year)
+                    val rating = if (config.moviesRatingEnabled) batchRatings.movieRatings[mKey] else null
+                    val badge = if (rating != null && rating > 0.0) {
+                        ImdbTagHelper.formatBadge(rating, config.imdbBadgePattern)
+                    } else null
+                    val destDir = File(config.movieDir)
+                    drafts.add(
+                        DraftItem(
                             mediaItem = item,
-                            proposedName = destName,
-                            proposedPath = destPath
+                            folderKey = "MOVIE|${canonicalSafe(destDir)}",
+                            targetDir = destDir,
+                            searchDirsForExisting = listOf(destDir),
+                            cleanBaseStem = baseStem,
+                            rating = rating,
+                            badge = badge,
+                            seasonRating = null,
+                            seasonFolderName = null,
+                            ext = item.file.extension
                         )
                     )
-                    val subNotice = if (item.companionSubtitles.isNotEmpty()) " (+${item.companionSubtitles.size} subs)" else ""
-                    onLog("Found Movie: ${item.originalName}$subNotice → $destName")
                 }
                 is MediaItem.TvEpisode -> {
-                    val ext = item.file.extension
-                    val epNum = item.episode
-                    val epEnd = item.episodeEnd
-                    val epTitle: String? = resolvedEpisodeTitles[item]
-
-                    val destName = NamingTemplateFormatter.formatTvEpisodeFilename(
+                    val epTitle = resolvedEpisodeTitles[item]
+                    val baseStem = NamingTemplateFormatter.formatTvEpisodeBaseStem(
                         template = config.tvTemplate,
                         showName = item.showName,
                         season = item.season,
-                        episode = epNum,
-                        episodeEnd = epEnd,
+                        episode = item.episode,
+                        episodeEnd = item.episodeEnd,
                         tag = item.tag,
                         episodeTitle = epTitle,
-                        tags = item.tags,
-                        ext = ext
+                        tags = item.tags
                     )
+                    val showSeasonKey = item.showName to item.season
+                    val seasonRating = if (config.tvSeasonRatingEnabled) batchRatings.seasonRatings[showSeasonKey] else null
+                    val seasonFolderName = ImdbTagHelper.formatSeasonFolderName(
+                        season = item.season,
+                        seasonRating = seasonRating,
+                        enabled = config.tvSeasonRatingEnabled,
+                        pattern = config.imdbBadgePattern
+                    )
+                    val epRatingsMap = batchRatings.episodeRatings[showSeasonKey] ?: emptyMap()
+                    val epRating = if (config.tvEpisodeRatingEnabled) {
+                        ImdbDatasetManager.computeMultiEpisodeRating(item.episode, item.episodeEnd, epRatingsMap)
+                    } else null
+                    val badge = if (epRating != null && epRating > 0.0) {
+                        ImdbTagHelper.formatBadge(epRating, config.imdbBadgePattern)
+                    } else null
 
                     val showFolder = File(config.tvDir, item.showName)
-                    val seasonFolder = File(showFolder, String.format("%02d", item.season))
-                    val destPath = File(seasonFolder, destName).absolutePath
+                    val targetSeasonDir = File(showFolder, seasonFolderName)
+                    val existingSeasonDirs = findMatchingSeasonFolders(showFolder, item.season)
+                    val searchDirs = (existingSeasonDirs + targetSeasonDir).distinctBy { canonicalSafe(it) }
 
-                    previewList.add(
-                        ScanPreviewItem(
+                    drafts.add(
+                        DraftItem(
                             mediaItem = item,
-                            proposedName = destName,
-                            proposedPath = destPath
+                            folderKey = "TV|${canonicalSafe(showFolder)}|${item.season}",
+                            targetDir = targetSeasonDir,
+                            searchDirsForExisting = searchDirs,
+                            cleanBaseStem = baseStem,
+                            rating = epRating,
+                            badge = badge,
+                            seasonRating = seasonRating,
+                            seasonFolderName = seasonFolderName,
+                            ext = item.file.extension
                         )
                     )
-                    val subNotice = if (item.companionSubtitles.isNotEmpty()) " (+${item.companionSubtitles.size} subs)" else ""
-                    onLog("Found TV Episode: ${item.originalName}$subNotice → $destName")
                 }
             }
-            onProgress(0.8f + (idx.toFloat() / rawItems.size.coerceAtLeast(1).toFloat()) * 0.2f)
         }
 
+        // Two-pass column alignment per logical destination folder
+        val alignedByDraftIndex = arrayOfNulls<AlignedEntryResult>(drafts.size)
+        val indexedDraftsByFolder = drafts.withIndex().groupBy { it.value.folderKey }
+
+        for ((_, folderGroup) in indexedDraftsByFolder) {
+            val firstDraft = folderGroup.first().value
+            val isMovieGroup = firstDraft.mediaItem is MediaItem.Movie
+            val ratingEnabled = if (isMovieGroup) config.moviesRatingEnabled else config.tvEpisodeRatingEnabled
+            val existingSearchDirs = folderGroup.flatMap { it.value.searchDirsForExisting }
+                .distinctBy { canonicalSafe(it) }
+
+            val existingVideos = extractExistingVideosForPass1(
+                dirs = existingSearchDirs,
+                excludedCanonicalPaths = allIncomingCanonicalPaths,
+                ratingEnabled = ratingEnabled,
+                badgePattern = config.imdbBadgePattern
+            )
+
+            val entries = mutableListOf<AlignmentEntry>()
+            for ((draftIdx, draft) in folderGroup) {
+                entries.add(
+                    AlignmentEntry(
+                        id = "INCOMING:$draftIdx",
+                        baseStem = draft.cleanBaseStem,
+                        badge = draft.badge
+                    )
+                )
+            }
+            for ((existIdx, existing) in existingVideos.withIndex()) {
+                entries.add(
+                    AlignmentEntry(
+                        id = "EXISTING:$existIdx",
+                        baseStem = existing.cleanBaseStem,
+                        badge = existing.badge
+                    )
+                )
+            }
+
+            val alignedResults = RatingColumnAligner.alignFolderEntries(
+                entries = entries,
+                alignColumn = config.alignRatingsColumn,
+                alignmentMode = config.alignmentMode,
+                columnGap = config.ratingColumnGap,
+                customMeasurer = widthMeasurer
+            )
+
+            for (res in alignedResults) {
+                if (res.id.startsWith("INCOMING:")) {
+                    val idx = res.id.removePrefix("INCOMING:").toInt()
+                    alignedByDraftIndex[idx] = res
+                }
+            }
+        }
+
+        val previewList = mutableListOf<ScanPreviewItem>()
+        for ((idx, draft) in drafts.withIndex()) {
+            val aligned = alignedByDraftIndex[idx]
+            val finalStem = aligned?.finalStem ?: draft.cleanBaseStem
+            val destName = if (draft.ext.isNotBlank()) "$finalStem.${draft.ext}" else finalStem
+            val destPath = File(draft.targetDir, destName).absolutePath
+
+            previewList.add(
+                ScanPreviewItem(
+                    mediaItem = draft.mediaItem,
+                    proposedName = destName,
+                    proposedPath = destPath,
+                    cleanBaseStem = draft.cleanBaseStem,
+                    imdbRating = draft.rating,
+                    imdbBadge = draft.badge,
+                    seasonRating = draft.seasonRating,
+                    seasonFolderName = draft.seasonFolderName
+                )
+            )
+
+            val subNotice = if (draft.mediaItem.companionSubtitles.isNotEmpty()) {
+                " (+${draft.mediaItem.companionSubtitles.size} subs)"
+            } else ""
+            when (draft.mediaItem) {
+                is MediaItem.Movie -> onLog("Found Movie: ${draft.mediaItem.originalName}$subNotice → $destName")
+                is MediaItem.TvEpisode -> {
+                    val folderLabel = draft.seasonFolderName?.let { "$it/" } ?: ""
+                    onLog("Found TV Episode: ${draft.mediaItem.originalName}$subNotice → $folderLabel$destName")
+                }
+            }
+        }
+
+        onProgress(1f)
         return previewList
     }
+
+    private fun remapPath(file: File, dirRemap: Map<String, String>): File {
+        if (dirRemap.isEmpty()) return file
+        val canon = canonicalSafe(file)
+        for ((oldPrefix, newPrefix) in dirRemap) {
+            if (canon == oldPrefix) return File(newPrefix)
+            if (canon.startsWith("$oldPrefix${File.separator}")) {
+                val rel = canon.removePrefix("$oldPrefix${File.separator}")
+                return File(newPrefix, rel)
+            }
+        }
+        return file
+    }
+
+    internal data class TrackedMovedRecord(
+        val record: MovedFileRecordEntity,
+        val subtitleSourceByCurrentNewPath: MutableMap<String, String>
+    )
 
     suspend fun executeBatch(
         items: List<ScanPreviewItem>,
         transactionDao: TransactionDao?,
+        config: AppConfig? = null,
+        widthMeasurer: TextWidthMeasurer? = null,
         onItemUpdated: (Int, ScanPreviewItem) -> Unit = { _, _ -> },
         onLog: (String) -> Unit = {}
     ): BatchExecutionResult {
@@ -173,16 +420,64 @@ object MediaBatchExecutor {
         var skippedTvCount = 0
         var failedCount = 0
 
-        val recordedMoves = mutableListOf<MovedFileRecordEntity>()
+        val trackedRecords = mutableListOf<TrackedMovedRecord>()
+        val dirRemap = mutableMapOf<String, String>()
+        val touchedDestFolders = linkedMapOf<String, Pair<File, Boolean>>() // canon -> (dir, isMovieFolder)
+        val cleanupEmptySourceDirs = mutableSetOf<File>()
 
+        // Step A: Reconcile existing TV season folder names (e.g. "01" <-> "01 [★ IMDb - 8.8]")
+        val tvSeasonTargets = items.filter {
+            it.isSelected && it.status == RenameStatus.PENDING && it.mediaItem is MediaItem.TvEpisode
+        }.groupBy {
+            val ep = it.mediaItem as MediaItem.TvEpisode
+            val targetDir = File(it.proposedPath).parentFile
+            Triple(targetDir?.parentFile, ep.season, targetDir)
+        }
+
+        for ((key, _) in tvSeasonTargets) {
+            val (showDir, season, targetSeasonDir) = key
+            if (showDir == null || targetSeasonDir == null || !showDir.exists()) continue
+            val existingMatching = findMatchingSeasonFolders(showDir, season)
+            for (oldDir in existingMatching) {
+                val oldCanon = canonicalSafe(oldDir)
+                val targetCanon = canonicalSafe(targetSeasonDir)
+                if (oldCanon != targetCanon) {
+                    if (!targetSeasonDir.exists()) {
+                        try {
+                            Files.move(oldDir.toPath(), targetSeasonDir.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                            dirRemap[oldCanon] = canonicalSafe(targetSeasonDir)
+                            onLog("📁 Renamed season folder: ${oldDir.name} → ${targetSeasonDir.name}")
+                        } catch (_: Exception) {
+                            cleanupEmptySourceDirs.add(oldDir)
+                        }
+                    } else {
+                        cleanupEmptySourceDirs.add(oldDir)
+                    }
+                }
+            }
+        }
+
+        // Step B: Move/rename selected items & companion subtitles
         for (i in items.indices) {
             val previewItem = items[i]
             if (!previewItem.isSelected || previewItem.status != RenameStatus.PENDING) {
                 continue
             }
 
-            val sourceFile = previewItem.mediaItem.file
+            val sourceFile = remapPath(previewItem.mediaItem.file, dirRemap)
             val destFile = File(previewItem.proposedPath)
+            val isMovie = previewItem.mediaItem is MediaItem.Movie
+
+            destFile.parentFile?.let { destParent ->
+                touchedDestFolders[canonicalSafe(destParent)] = destParent to isMovie
+            }
+
+            if (canonicalSafe(sourceFile) == canonicalSafe(destFile)) {
+                onItemUpdated(i, previewItem.copy(status = RenameStatus.SUCCESS))
+                if (isMovie) movieCount++ else tvCount++
+                onLog("ℹ️ Already up to date: ${destFile.name}")
+                continue
+            }
 
             if (!sourceFile.exists()) {
                 val failed = previewItem.copy(
@@ -201,19 +496,22 @@ object MediaBatchExecutor {
                     errorMessage = "Destination file already exists"
                 )
                 onItemUpdated(i, skipped)
-                when (previewItem.mediaItem) {
-                    is MediaItem.Movie -> skippedMovieCount++
-                    is MediaItem.TvEpisode -> skippedTvCount++
-                }
+                if (isMovie) skippedMovieCount++ else skippedTvCount++
                 onLog("⚠️ Skipped: Destination already exists: ${previewItem.proposedName}")
                 continue
             }
 
             try {
+                sourceFile.parentFile?.let { srcParent ->
+                    if (!isMovie && canonicalSafe(srcParent) != canonicalSafe(destFile.parentFile ?: srcParent)) {
+                        cleanupEmptySourceDirs.add(srcParent)
+                    }
+                }
                 destFile.parentFile?.mkdirs()
                 moveFileSafely(sourceFile, destFile)
 
                 val movedSubs = mutableListOf<SubtitleMovePair>()
+                val subOrigByNewPath = mutableMapOf<String, String>()
                 val usedNames = mutableSetOf<String>()
                 val existingSubs = destFile.parentFile
                     ?.listFiles { f -> MediaScanner.isSubtitleFile(f) }
@@ -221,16 +519,18 @@ object MediaBatchExecutor {
                     ?: emptyList()
                 usedNames.addAll(existingSubs)
 
-                for (subFile in previewItem.mediaItem.companionSubtitles) {
+                for (rawSubFile in previewItem.mediaItem.companionSubtitles) {
+                    val subFile = remapPath(rawSubFile, dirRemap)
                     if (subFile.exists()) {
                         val subDestName = computeSubtitleDestName(subFile, previewItem.proposedName, usedNames)
                         usedNames.add(subDestName)
                         val subDestFile = File(destFile.parentFile, subDestName)
                         if (!subDestFile.exists()) {
                             try {
-                                val oldSubPath = subFile.absolutePath
+                                val oldSubPath = rawSubFile.absolutePath
                                 moveFileSafely(subFile, subDestFile)
                                 movedSubs.add(SubtitleMovePair(oldPath = oldSubPath, newPath = subDestFile.absolutePath))
+                                subOrigByNewPath[canonicalSafe(subDestFile)] = oldSubPath
                                 onLog("   📄 Subtitle moved: ${subFile.name} → $subDestName")
                             } catch (subEx: Exception) {
                                 onLog("   ⚠️ Subtitle move error: ${subEx.message}")
@@ -240,22 +540,18 @@ object MediaBatchExecutor {
                 }
 
                 val now = System.currentTimeMillis()
-                recordedMoves.add(
-                    MovedFileRecordEntity(
-                        batchId = 0L,
-                        oldPath = sourceFile.absolutePath,
-                        newPath = destFile.absolutePath,
-                        movedSubtitlePairsJson = RoomJsonConverters.encodeSubtitlePairs(movedSubs),
-                        mediaType = if (previewItem.mediaItem is MediaItem.Movie) "MOVIE" else "TV",
-                        timestamp = now
-                    )
+                val record = MovedFileRecordEntity(
+                    batchId = 0L,
+                    oldPath = previewItem.mediaItem.file.absolutePath,
+                    newPath = destFile.absolutePath,
+                    movedSubtitlePairsJson = RoomJsonConverters.encodeSubtitlePairs(movedSubs),
+                    mediaType = if (isMovie) "MOVIE" else "TV",
+                    timestamp = now
                 )
+                trackedRecords.add(TrackedMovedRecord(record, subOrigByNewPath))
 
                 onItemUpdated(i, previewItem.copy(status = RenameStatus.SUCCESS))
-                when (previewItem.mediaItem) {
-                    is MediaItem.Movie -> movieCount++
-                    is MediaItem.TvEpisode -> tvCount++
-                }
+                if (isMovie) movieCount++ else tvCount++
                 onLog("✅ Moved: ${previewItem.mediaItem.originalName} → ${previewItem.proposedName}")
             } catch (e: Exception) {
                 failedCount++
@@ -270,6 +566,29 @@ object MediaBatchExecutor {
             }
         }
 
+        // Remove any old season folders that are now empty after in-place reorganization
+        for (dir in cleanupEmptySourceDirs) {
+            if (dir.exists() && dir.isDirectory && (dir.listFiles()?.isEmpty() == true)) {
+                dir.delete()
+            }
+        }
+
+        // Step C: Re-align all files (newly moved + pre-existing) & strip disabled badges per touched destination folder
+        if (config != null) {
+            for ((_, folderInfo) in touchedDestFolders) {
+                val (destDir, isMovieFolder) = folderInfo
+                realignDestinationFolder(
+                    destDir = destDir,
+                    isMovieFolder = isMovieFolder,
+                    config = config,
+                    widthMeasurer = widthMeasurer,
+                    trackedRecords = trackedRecords,
+                    onLog = onLog
+                )
+            }
+        }
+
+        val recordedMoves = trackedRecords.map { it.record }
         var batchId: Long? = null
         if (recordedMoves.isNotEmpty() && transactionDao != null) {
             val batch = OrganizeBatchEntity(
@@ -292,6 +611,144 @@ object MediaBatchExecutor {
             failedCount = failedCount,
             elapsedMillis = elapsedMillis
         )
+    }
+
+    /**
+     * Re-aligns existing files (and their companion subtitles) inside [destDir] without re-fetching metadata.
+     * Also cleanly removes old IMDb rating badges if the corresponding rating toggle was turned OFF.
+     */
+    internal fun realignDestinationFolder(
+        destDir: File,
+        isMovieFolder: Boolean,
+        config: AppConfig,
+        widthMeasurer: TextWidthMeasurer?,
+        trackedRecords: MutableList<TrackedMovedRecord>,
+        onLog: (String) -> Unit
+    ) {
+        if (!destDir.exists() || !destDir.isDirectory) return
+        val videoFiles = destDir.listFiles { f -> MediaScanner.isVideoFile(f) }?.sortedBy { it.name.lowercase() }
+            ?: return
+        if (videoFiles.isEmpty()) return
+
+        val ratingEnabled = if (isMovieFolder) config.moviesRatingEnabled else config.tvEpisodeRatingEnabled
+        val entries = videoFiles.mapIndexed { idx, file ->
+            val rawStem = file.nameWithoutExtension
+            val stripped = ImdbTagHelper.stripImdbTags(rawStem).trimEnd()
+            val badge = if (ratingEnabled) {
+                val numeric = ImdbTagHelper.extractExistingImdbRatingValue(rawStem)
+                if (numeric != null) {
+                    ImdbTagHelper.formatBadge(numeric, config.imdbBadgePattern)
+                } else {
+                    ImdbTagHelper.extractExistingImdbBadge(rawStem)
+                }
+            } else {
+                null
+            }
+            AlignmentEntry(id = idx.toString(), baseStem = stripped, badge = badge)
+        }
+
+        val alignedResults = RatingColumnAligner.alignFolderEntries(
+            entries = entries,
+            alignColumn = config.alignRatingsColumn,
+            alignmentMode = config.alignmentMode,
+            columnGap = config.ratingColumnGap,
+            customMeasurer = widthMeasurer
+        )
+
+        for (idx in videoFiles.indices) {
+            val file = videoFiles[idx]
+            val aligned = alignedResults[idx]
+            val ext = file.extension
+            val targetName = if (ext.isNotBlank()) "${aligned.finalStem}.$ext" else aligned.finalStem
+            if (targetName == file.name) continue
+
+            val targetFile = File(destDir, targetName)
+            if (targetFile.exists()) continue
+
+            // Discover companion subtitles for this video BEFORE moving it
+            val companionSubs = SubtitleHelper.findCompanionSubtitlesAdv(file, emptyList())
+                .filter { canonicalSafe(it.parentFile ?: destDir) == canonicalSafe(destDir) }
+
+            try {
+                val oldFilePath = file.absolutePath
+                val oldFileCanon = canonicalSafe(file)
+                moveFileSafely(file, targetFile)
+                onLog("📐 Re-aligned: ${file.name} → $targetName")
+
+                val usedSubNames = destDir.listFiles { f -> MediaScanner.isSubtitleFile(f) }
+                    ?.map { it.name }
+                    ?.toMutableSet() ?: mutableSetOf()
+
+                val realignedSubPairs = mutableListOf<SubtitleMovePair>()
+                for (subFile in companionSubs) {
+                    if (!subFile.exists()) continue
+                    val oldSubPath = subFile.absolutePath
+                    val oldSubCanon = canonicalSafe(subFile)
+                    usedSubNames.remove(subFile.name)
+                    val newSubName = SubtitleHelper.subtitleDestinationName(
+                        baseStem = aligned.finalStem,
+                        subtitlePath = subFile.absolutePath,
+                        usedNames = usedSubNames
+                    )
+                    usedSubNames.add(newSubName)
+                    if (newSubName == subFile.name) continue
+                    val newSubFile = File(destDir, newSubName)
+                    if (!newSubFile.exists()) {
+                        moveFileSafely(subFile, newSubFile)
+                        realignedSubPairs.add(SubtitleMovePair(oldPath = oldSubPath, newPath = newSubFile.absolutePath))
+                        onLog("   📄 Subtitle re-aligned: ${subFile.name} → $newSubName")
+
+                        // Update existing tracked record if this subtitle was just moved in Step B
+                        trackedRecords.firstOrNull { tr ->
+                            tr.subtitleSourceByCurrentNewPath.containsKey(oldSubCanon)
+                        }?.let { tr ->
+                            val origOld = tr.subtitleSourceByCurrentNewPath.remove(oldSubCanon)!!
+                            tr.subtitleSourceByCurrentNewPath[canonicalSafe(newSubFile)] = origOld
+                        }
+                    }
+                }
+
+                // If this video was moved in Step B of this same batch, update its record directly for clean 1-step Undo
+                val existingTrackedIdx = trackedRecords.indexOfFirst { canonicalSafe(File(it.record.newPath)) == oldFileCanon }
+                if (existingTrackedIdx >= 0) {
+                    val tracked = trackedRecords[existingTrackedIdx]
+                    val currentSubs = RoomJsonConverters.decodeSubtitlePairs(tracked.record.movedSubtitlePairsJson)
+                        .toMutableList()
+                    for (pair in realignedSubPairs) {
+                        val subIdx = currentSubs.indexOfFirst { canonicalSafe(File(it.newPath)) == canonicalSafe(File(pair.oldPath)) }
+                        if (subIdx >= 0) {
+                            currentSubs[subIdx] = currentSubs[subIdx].copy(newPath = pair.newPath)
+                        } else {
+                            currentSubs.add(pair)
+                        }
+                    }
+                    trackedRecords[existingTrackedIdx] = tracked.copy(
+                        record = tracked.record.copy(
+                            newPath = targetFile.absolutePath,
+                            movedSubtitlePairsJson = RoomJsonConverters.encodeSubtitlePairs(currentSubs)
+                        )
+                    )
+                } else {
+                    trackedRecords.add(
+                        TrackedMovedRecord(
+                            record = MovedFileRecordEntity(
+                                batchId = 0L,
+                                oldPath = oldFilePath,
+                                newPath = targetFile.absolutePath,
+                                movedSubtitlePairsJson = RoomJsonConverters.encodeSubtitlePairs(realignedSubPairs),
+                                mediaType = if (isMovieFolder) "MOVIE" else "TV",
+                                timestamp = System.currentTimeMillis()
+                            ),
+                            subtitleSourceByCurrentNewPath = realignedSubPairs.associate {
+                                canonicalSafe(File(it.newPath)) to it.oldPath
+                            }.toMutableMap()
+                        )
+                    )
+                }
+            } catch (e: Exception) {
+                onLog("⚠️ Re-align error for ${file.name}: ${e.message}")
+            }
+        }
     }
 
     suspend fun undoBatch(
@@ -417,18 +874,10 @@ object MediaBatchExecutor {
 
     private fun cleanupEmptyDestinationParents(dir: File, stopAt: File) {
         var current: File? = dir
-        val stopCanonical = try {
-            stopAt.canonicalPath
-        } catch (e: Exception) {
-            stopAt.absolutePath
-        }
+        val stopCanonical = canonicalSafe(stopAt)
 
         while (current != null && current.exists()) {
-            val currentCanonical = try {
-                current.canonicalPath
-            } catch (e: Exception) {
-                current.absolutePath
-            }
+            val currentCanonical = canonicalSafe(current)
             if (currentCanonical == stopCanonical || !currentCanonical.startsWith("$stopCanonical${File.separator}")) {
                 break
             }

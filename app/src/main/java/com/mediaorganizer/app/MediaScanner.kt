@@ -282,7 +282,8 @@ object MediaScanner {
     }
 
     fun classifyTvEpisode(parentDirName: String, filename: String): TvEpisodeInfo? {
-        val nameWithoutExt = filename.substringBeforeLast(".")
+        val rawStem = filename.substringBeforeLast(".")
+        val nameWithoutExt = ImdbTagHelper.stripImdbTags(rawStem)
         if (isUnambiguousCameraRecording(nameWithoutExt)) return null
 
         val matcher = EPISODE_PATTERN.matcher(nameWithoutExt)
@@ -304,8 +305,9 @@ object MediaScanner {
 
         val showPartEnd = matcher.start()
         val showPart = nameWithoutExt.substring(0, showPartEnd).trim(' ', '.', '-', '_')
-        
-        val rawShowName = if (showPart.isNotEmpty()) showPart else parentDirName
+
+        val cleanParentDir = ImdbTagHelper.stripImdbTags(parentDirName)
+        val rawShowName = if (showPart.isNotEmpty()) showPart else cleanParentDir
         val cleanedShowName = sanitizeFilename(cleanReleaseName(rawShowName))
         val tags = MediaTagExtractor.extract(nameWithoutExt)
         val titleHint = extractEpisodeTitleHint(nameWithoutExt.substring(matcher.end()))
@@ -403,7 +405,7 @@ object MediaScanner {
     )
 
     fun classifyMovie(filename: String): MovieInfo? {
-        val nameWithoutExt = filename.substringBeforeLast(".")
+        val nameWithoutExt = ImdbTagHelper.stripImdbTags(filename.substringBeforeLast("."))
         if (isLikelyCameraOrPersonalRecording(nameWithoutExt)) return null
 
         val cleaned = stripResolutionPairs(cleanReleaseName(nameWithoutExt))
@@ -509,7 +511,8 @@ object MediaScanner {
                 }
             } else if (isVideoFile(file)) {
                 onProgress("Scanning file: ${file.name}")
-                val tvInfo = classifyTvEpisode(currentDir.name, file.name)
+                val inferredShowParent = ImdbTagHelper.inferShowNameFromParentDirs(file)
+                val tvInfo = classifyTvEpisode(inferredShowParent.ifBlank { currentDir.name }, file.name)
                 if (tvInfo != null) {
                     val companionSubs = SubtitleHelper.findCompanionSubtitlesAdv(
                         file, excludedPaths, tvInfo.season, tvInfo.episode, tvInfo.episodeEnd

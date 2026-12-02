@@ -12,7 +12,9 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -24,8 +26,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -34,16 +39,22 @@ import com.mediaorganizer.app.MediaScanner.MediaItem
 import com.mediaorganizer.app.RenameStatus
 import com.mediaorganizer.app.ScanPreviewItem
 import kotlinx.coroutines.launch
-import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.widget.Toast
+import com.mediaorganizer.app.AlignmentEntry
+import com.mediaorganizer.app.AlignmentMode
+import com.mediaorganizer.app.AppUpdateCheckResult
+import com.mediaorganizer.app.AppUpdateChecker
+import com.mediaorganizer.app.BuildConfig
 import com.mediaorganizer.app.CleanupExecutor
+import com.mediaorganizer.app.ImdbTagHelper
 import com.mediaorganizer.app.MainActivity
 import com.mediaorganizer.app.MediaTagExtractor
 import com.mediaorganizer.app.NamingTemplateFormatter
+import com.mediaorganizer.app.RatingColumnAligner
 import com.mediaorganizer.app.data.BatchWithRecords
 import com.mediaorganizer.app.data.CleanupBatchWithRecords
 import com.mediaorganizer.app.data.RoomJsonConverters
@@ -52,6 +63,7 @@ import java.net.URLDecoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 // Highly Vibrant Premium Color Palette
 val IndigoDark = Color(0xFF1E1B4B)  // Deep rich Indigo
@@ -237,6 +249,7 @@ fun MediaOrganizerUi(viewModel: MediaOrganizerViewModel) {
 @Composable
 fun OrganizeTab(viewModel: MediaOrganizerViewModel) {
     var showHistoryDialog by rememberSaveable { mutableStateOf(false) }
+    val imdbDatasetState by viewModel.imdbDatasetState.collectAsState()
 
     if (showHistoryDialog) {
         TransactionHistoryDialog(
@@ -298,6 +311,36 @@ fun OrganizeTab(viewModel: MediaOrganizerViewModel) {
                     trackColor = Color(0x3306B6D4)
                 )
             }
+            if (imdbDatasetState.isDownloading) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = imdbDatasetState.statusMessage,
+                        color = TerminalYellow,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "${(imdbDatasetState.progress * 100).toInt()}%",
+                        color = TerminalYellow,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Spacer(modifier = Modifier.height(2.dp))
+                LinearProgressIndicator(
+                    progress = { imdbDatasetState.progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp)),
+                    color = TerminalYellow,
+                    trackColor = Color(0x33FFD600)
+                )
+            }
             Spacer(modifier = Modifier.height(8.dp))
         }
 
@@ -339,10 +382,11 @@ fun OrganizeTab(viewModel: MediaOrganizerViewModel) {
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    itemsIndexed(displayItems) { index, item ->
+                    itemsIndexed(displayItems) { _, item ->
                         val originalIndex = viewModel.scannedItems.indexOf(item)
                         ScanPreviewCard(
                             item = item,
+                            alignmentMode = viewModel.alignmentMode,
                             onClick = { if (originalIndex >= 0) viewModel.toggleSelectItem(originalIndex) }
                         )
                     }
@@ -498,12 +542,16 @@ fun ResultsHeaderRow(viewModel: MediaOrganizerViewModel) {
 }
 
 @Composable
-fun ScanPreviewCard(item: ScanPreviewItem, onClick: () -> Unit) {
+fun ScanPreviewCard(
+    item: ScanPreviewItem,
+    alignmentMode: AlignmentMode = AlignmentMode.PROPORTIONAL,
+    onClick: () -> Unit
+) {
     val isMovie = item.mediaItem is MediaItem.Movie
     val fileSize = remember(item.mediaItem.file) { item.mediaItem.file.length() }
     val formattedSize = formatFileSize(fileSize)
 
-    // Shortened destination path (last 2 segments)
+    // Shortened destination path (last 2 segments, preserving rated season folder like "01 [★ IMDb - 8.8]")
     val shortDestPath = remember(item.proposedPath) {
         val parts = item.proposedPath.split("/").filter { it.isNotBlank() }
         if (parts.size >= 2) ".../${parts.takeLast(2).joinToString("/")}" else item.proposedPath
@@ -541,7 +589,7 @@ fun ScanPreviewCard(item: ScanPreviewItem, onClick: () -> Unit) {
 
             // File Information Details
             Column(modifier = Modifier.weight(1f)) {
-                // Category Badge + Original Name
+                // Category Badge + IMDb Pills + Original Name
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Box(
                         modifier = Modifier
@@ -557,6 +605,36 @@ fun ScanPreviewCard(item: ScanPreviewItem, onClick: () -> Unit) {
                             fontSize = 8.sp,
                             fontWeight = FontWeight.Bold
                         )
+                    }
+                    if (item.imdbRating != null) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0x33F59E0B), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "★ ${ImdbTagHelper.formatRatingValue(item.imdbRating)}",
+                                color = TerminalYellow,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                    if (!isMovie && item.seasonRating != null) {
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .background(Color(0x338B5CF6), RoundedCornerShape(4.dp))
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        ) {
+                            Text(
+                                text = "S★ ${ImdbTagHelper.formatRatingValue(item.seasonRating)}",
+                                color = Color(0xFFC4B5FD),
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
                     if (item.mediaItem.companionSubtitles.isNotEmpty()) {
                         Spacer(modifier = Modifier.width(4.dp))
@@ -599,7 +677,8 @@ fun ScanPreviewCard(item: ScanPreviewItem, onClick: () -> Unit) {
                         color = CyanPrimary,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
-                        maxLines = 1,
+                        fontFamily = if (alignmentMode == AlignmentMode.MONOSPACE) FontFamily.Monospace else FontFamily.Default,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
@@ -803,6 +882,8 @@ fun TerminalLogView(viewModel: MediaOrganizerViewModel, modifier: Modifier = Mod
                         log.contains("Found TV Episode:") ||
                             log.contains("Found Movie:") ||
                             log.contains("Scanning file:") ||
+                            log.contains("Re-aligned:") ||
+                            log.contains("Renamed season folder:") ||
                             log.contains("✅ Moved:")
                     Text(
                         text = log,
@@ -932,6 +1013,12 @@ fun StatRow(label: String, value: String, color: Color) {
 
 @Composable
 fun AppHeader() {
+    var showDeveloperDialog by rememberSaveable { mutableStateOf(false) }
+
+    if (showDeveloperDialog) {
+        DeveloperAboutDialog(onDismiss = { showDeveloperDialog = false })
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -943,20 +1030,309 @@ fun AppHeader() {
             fontSize = 20.sp,
             fontWeight = FontWeight.Bold
         )
-        Column(horizontalAlignment = Alignment.End) {
+        Column(
+            horizontalAlignment = Alignment.End,
+            modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { showDeveloperDialog = true }
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        ) {
             Text(
                 text = "Developed by",
                 color = TextSecondary,
                 fontSize = 10.sp
             )
             Text(
-                text = "Dastgir Siddiq",
+                text = AppUpdateChecker.DEVELOPER_NAME,
                 color = PinkAccent,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold
             )
         }
     }
+}
+
+@Composable
+fun DeveloperAboutDialog(onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
+    val scope = rememberCoroutineScope()
+
+    val currentVersion = BuildConfig.VERSION_NAME
+    val buildCode = BuildConfig.VERSION_CODE
+    val buildType = BuildConfig.BUILD_TYPE.replaceFirstChar { it.uppercase() }
+
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateResult by remember { mutableStateOf<AppUpdateCheckResult?>(null) }
+
+    fun triggerUpdateCheck() {
+        if (isCheckingUpdate) return
+        isCheckingUpdate = true
+        scope.launch {
+            updateResult = AppUpdateChecker.checkForUpdate(currentVersion)
+            isCheckingUpdate = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        triggerUpdateCheck()
+    }
+
+    fun openExternalUrl(url: String) {
+        try {
+            uriHandler.openUri(url)
+        } catch (e: Exception) {
+            Toast.makeText(context, "Unable to open browser: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF0F172A),
+        titleContentColor = CyanPrimary,
+        textContentColor = TextPrimary,
+        title = {
+            Column {
+                Text(
+                    text = "⚡ Media Organizer",
+                    color = CyanPrimary,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Developer & Build Info",
+                    color = TextSecondary,
+                    fontSize = 11.sp
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Developer & Build card
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0x66111827), RoundedCornerShape(10.dp))
+                        .border(1.dp, Color(0x3306B6D4), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Developer", color = TextSecondary, fontSize = 11.sp)
+                        Text(
+                            AppUpdateChecker.DEVELOPER_NAME,
+                            color = PinkAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Version", color = TextSecondary, fontSize = 11.sp)
+                        Text(
+                            "v$currentVersion (Build $buildCode)",
+                            color = EmeraldSuccess,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text("Build Type", color = TextSecondary, fontSize = 11.sp)
+                        Text(
+                            buildType,
+                            color = CyanPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Built with Kotlin, Jetpack Compose Material 3, Room DB, WorkManager, TVMaze/Wikipedia parsers, and streaming IMDb dataset + visual column alignment engine.",
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
+                }
+
+                // Repository Details & Clickable Link
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0x66111827), RoundedCornerShape(10.dp))
+                        .border(1.dp, Color(0x338B5CF6), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "Repository: ${AppUpdateChecker.REPOSITORY_SLUG}",
+                        color = VioletSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Open-source automated Android media organizer for classifying Movies & TV Series, resolving accurate titles & IMDb ratings, aligning columns, syncing subtitles, and reverting batches safely.",
+                        color = TextSecondary,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
+                    Text(
+                        text = AppUpdateChecker.REPOSITORY_URL,
+                        color = CyanPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textDecoration = TextDecoration.Underline,
+                        modifier = Modifier
+                            .clickable { openExternalUrl(AppUpdateChecker.REPOSITORY_URL) }
+                            .padding(vertical = 2.dp)
+                    )
+                }
+
+                // App Update Section
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0x66111827), RoundedCornerShape(10.dp))
+                        .border(1.dp, Color(0x33EC4899), RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "App Updates",
+                        color = PinkAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    if (isCheckingUpdate) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = CyanPrimary,
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = "Checking GitHub Releases...",
+                                color = TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    } else {
+                        val res = updateResult
+                        when {
+                            res == null -> {
+                                Text(
+                                    text = "Tap Check for Update to verify the latest GitHub release.",
+                                    color = TextSecondary,
+                                    fontSize = 11.sp
+                                )
+                            }
+                            res.isUpdateAvailable && res.latestRelease != null -> {
+                                val rel = res.latestRelease
+                                Text(
+                                    text = "🚀 New version available: ${rel.releaseName} (${rel.tagName})",
+                                    color = TerminalYellow,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (rel.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        text = rel.releaseNotes.take(180),
+                                        color = TextSecondary,
+                                        fontSize = 10.sp,
+                                        lineHeight = 14.sp
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        openExternalUrl(rel.apkDownloadUrl ?: rel.htmlUrl)
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = EmeraldSuccess),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "⬇️ Download & Update (${rel.tagName})",
+                                        fontSize = 11.sp,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                            res.errorMessage != null -> {
+                                Text(
+                                    text = "ℹ️ Update check: ${res.errorMessage}",
+                                    color = TextSecondary,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            else -> {
+                                val latestTag = res.latestRelease?.tagName ?: "v$currentVersion"
+                                Text(
+                                    text = "✅ Up to date ($latestTag installed)",
+                                    color = EmeraldSuccess,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { triggerUpdateCheck() },
+                            enabled = !isCheckingUpdate,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("🔄 Check", fontSize = 10.sp, color = CyanPrimary)
+                        }
+                        Button(
+                            onClick = {
+                                val targetUrl = updateResult?.latestRelease?.apkDownloadUrl
+                                    ?: updateResult?.latestRelease?.htmlUrl
+                                    ?: AppUpdateChecker.RELEASES_PAGE_URL
+                                openExternalUrl(targetUrl)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = TealVibrant),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1.2f)
+                        ) {
+                            Text("🚀 Update / Releases", fontSize = 10.sp, color = Color.White, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = CyanPrimary),
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(stringResource(R.string.close), color = Color.White, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable
@@ -1259,6 +1635,10 @@ fun SettingsTab(viewModel: MediaOrganizerViewModel, onSaved: () -> Unit) {
             
             item {
                 ScanOptionsCard(viewModel = viewModel, onSaved = onSaved)
+            }
+
+            item {
+                ImdbRatingsSettingsCard(viewModel = viewModel, onSaved = onSaved)
             }
 
             item {
@@ -1688,6 +2068,243 @@ fun ScanOptionsCard(viewModel: MediaOrganizerViewModel, onSaved: () -> Unit) {
                     onSaved()
                 }
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ImdbRatingsSettingsCard(viewModel: MediaOrganizerViewModel, onSaved: () -> Unit) {
+    val datasetState by viewModel.imdbDatasetState.collectAsState()
+    val formatter = remember { SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault()) }
+
+    val columnPreviewLines = remember(
+        viewModel.moviesRatingEnabled,
+        viewModel.alignRatingsColumn,
+        viewModel.alignmentMode,
+        viewModel.ratingColumnGap,
+        viewModel.imdbBadgePattern
+    ) {
+        val b1 = if (viewModel.moviesRatingEnabled) ImdbTagHelper.formatBadge(8.8, viewModel.imdbBadgePattern) else null
+        val b2 = if (viewModel.moviesRatingEnabled) ImdbTagHelper.formatBadge(8.6, viewModel.imdbBadgePattern) else null
+        val aligned = RatingColumnAligner.alignFolderEntries(
+            entries = listOf(
+                AlignmentEntry("1", "Inception (2010)", b1),
+                AlignmentEntry("2", "Interstellar (2014)", b2)
+            ),
+            alignColumn = viewModel.alignRatingsColumn,
+            alignmentMode = viewModel.alignmentMode,
+            columnGap = viewModel.ratingColumnGap
+        )
+        aligned.map { "${it.finalStem}.mkv" }
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, GlassBorderNeon, RoundedCornerShape(12.dp)),
+        colors = CardDefaults.cardColors(containerColor = GlassBackplate),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(text = "⭐ IMDb Ratings", color = CyanPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+
+            SettingSwitchRow(
+                label = "Movies rating",
+                checked = viewModel.moviesRatingEnabled,
+                onCheckedChange = {
+                    viewModel.moviesRatingEnabled = it
+                    onSaved()
+                }
+            )
+            SettingSwitchRow(
+                label = "TV season rating",
+                checked = viewModel.tvSeasonRatingEnabled,
+                onCheckedChange = {
+                    viewModel.tvSeasonRatingEnabled = it
+                    onSaved()
+                }
+            )
+            SettingSwitchRow(
+                label = "TV episode rating",
+                checked = viewModel.tvEpisodeRatingEnabled,
+                onCheckedChange = {
+                    viewModel.tvEpisodeRatingEnabled = it
+                    onSaved()
+                }
+            )
+            SettingSwitchRow(
+                label = "Align ratings in column",
+                checked = viewModel.alignRatingsColumn,
+                onCheckedChange = {
+                    viewModel.alignRatingsColumn = it
+                    onSaved()
+                }
+            )
+
+            Text(text = "Alignment mode", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilterChip(
+                    selected = viewModel.alignmentMode == AlignmentMode.PROPORTIONAL,
+                    onClick = {
+                        viewModel.alignmentMode = AlignmentMode.PROPORTIONAL
+                        onSaved()
+                    },
+                    label = { Text("Proportional (File Managers)", fontSize = 10.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = TealVibrant,
+                        selectedLabelColor = Color.White
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                FilterChip(
+                    selected = viewModel.alignmentMode == AlignmentMode.MONOSPACE,
+                    onClick = {
+                        viewModel.alignmentMode = AlignmentMode.MONOSPACE
+                        onSaved()
+                    },
+                    label = { Text("Monospace (Terminal)", fontSize = 10.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = TealVibrant,
+                        selectedLabelColor = Color.White
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Column spacing gap", color = TextSecondary, fontSize = 11.sp)
+                Text(
+                    text = "${viewModel.ratingColumnGap} spaces",
+                    color = CyanPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Slider(
+                value = viewModel.ratingColumnGap.toFloat(),
+                onValueChange = { viewModel.ratingColumnGap = it.roundToInt().coerceIn(1, 12) },
+                onValueChangeFinished = { onSaved() },
+                valueRange = 1f..12f,
+                steps = 10,
+                colors = SliderDefaults.colors(
+                    thumbColor = CyanPrimary,
+                    activeTrackColor = CyanPrimary
+                )
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Badge pattern ({rating})", color = TextSecondary, fontSize = 11.sp)
+                Text(
+                    text = "Reset",
+                    color = PinkAccent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clickable {
+                            viewModel.imdbBadgePattern = ImdbTagHelper.DEFAULT_BADGE_PATTERN
+                            onSaved()
+                        }
+                        .padding(4.dp)
+                )
+            }
+            OutlinedTextField(
+                value = viewModel.imdbBadgePattern,
+                onValueChange = {
+                    viewModel.imdbBadgePattern = it
+                    onSaved()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, color = TextPrimary, fontFamily = FontFamily.Monospace),
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = CyanPrimary,
+                    unfocusedBorderColor = Color(0xFF374151)
+                )
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0x55000000), RoundedCornerShape(6.dp))
+                    .padding(8.dp)
+            ) {
+                val previewFamily = if (viewModel.alignmentMode == AlignmentMode.MONOSPACE) FontFamily.Monospace else FontFamily.Default
+                for (line in columnPreviewLines) {
+                    Text(
+                        text = line,
+                        color = EmeraldSuccess,
+                        fontSize = 10.sp,
+                        fontFamily = previewFamily,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = viewModel.omdbApiKey,
+                onValueChange = {
+                    viewModel.omdbApiKey = it
+                    onSaved()
+                },
+                label = { Text("OMDb API Key (optional fallback)", fontSize = 10.sp) },
+                modifier = Modifier.fillMaxWidth(),
+                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 11.sp, color = TextPrimary, fontFamily = FontFamily.Monospace),
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = CyanPrimary,
+                    unfocusedBorderColor = Color(0xFF374151)
+                )
+            )
+
+            Divider(color = Color(0x22FFFFFF))
+
+            val lastUpdatedText = datasetState.lastUpdatedMillis?.let { ts ->
+                "Last updated: ${formatter.format(Date(ts))}"
+            } ?: "Last updated: Never"
+            Text(text = lastUpdatedText, color = TextSecondary, fontSize = 10.sp)
+            Text(text = datasetState.statusMessage, color = CyanPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+
+            if (datasetState.isDownloading) {
+                LinearProgressIndicator(
+                    progress = { datasetState.progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = TerminalYellow,
+                    trackColor = Color(0x33FFD600)
+                )
+            }
+
+            Button(
+                onClick = { viewModel.refreshImdbDatasetCache() },
+                enabled = !viewModel.isRefreshingImdbDataset && !datasetState.isDownloading && !viewModel.isScanning && !viewModel.isRenaming,
+                colors = ButtonDefaults.buttonColors(containerColor = VioletVibrant),
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (viewModel.isRefreshingImdbDataset || datasetState.isDownloading) {
+                        "Downloading IMDb datasets..."
+                    } else {
+                        "🔄 Refresh IMDb dataset cache"
+                    },
+                    fontSize = 11.sp,
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
     }
 }

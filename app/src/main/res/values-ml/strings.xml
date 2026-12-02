@@ -34,4 +34,5 @@
     <string name="source_directory">ഉറവിട ഡയറക്ടറി</string>
     <string name="movies_target">സിനിമകളുടെ ലക്ഷ്യം</string>
     <string name="tv_series_target">ടിവി സീരീസ് ലക്ഷ്യം</string>
+    <string name="qs_tile_scan">മീഡിയ സ്കാൻ</string>
 </resources>

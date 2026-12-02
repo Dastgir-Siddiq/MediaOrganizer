@@ -15,7 +15,15 @@ data class AppConfig(
     val watchdogEnabled: Boolean = false,
     val watchdogIntervalHours: Int = DEFAULT_WATCHDOG_INTERVAL_HOURS,
     val watchdogRequireCharging: Boolean = true,
-    val watchdogRequireIdle: Boolean = false
+    val watchdogRequireIdle: Boolean = false,
+    val moviesRatingEnabled: Boolean = true,
+    val tvSeasonRatingEnabled: Boolean = true,
+    val tvEpisodeRatingEnabled: Boolean = true,
+    val alignRatingsColumn: Boolean = true,
+    val alignmentMode: AlignmentMode = AlignmentMode.PROPORTIONAL,
+    val ratingColumnGap: Int = RatingColumnAligner.DEFAULT_COLUMN_GAP,
+    val imdbBadgePattern: String = ImdbTagHelper.DEFAULT_BADGE_PATTERN,
+    val omdbApiKey: String = ""
 ) {
     companion object {
         const val DEFAULT_BASE_PATH = "/storage/emulated/0/Download"
@@ -83,7 +91,16 @@ object AppPreferences {
             watchdogEnabled = prefs.getBoolean("watchdogEnabled", false),
             watchdogIntervalHours = prefs.getInt("watchdogIntervalHours", AppConfig.DEFAULT_WATCHDOG_INTERVAL_HOURS).coerceAtLeast(0),
             watchdogRequireCharging = prefs.getBoolean("watchdogRequireCharging", true),
-            watchdogRequireIdle = prefs.getBoolean("watchdogRequireIdle", false)
+            watchdogRequireIdle = prefs.getBoolean("watchdogRequireIdle", false),
+            moviesRatingEnabled = prefs.getBoolean("moviesRatingEnabled", true),
+            tvSeasonRatingEnabled = prefs.getBoolean("tvSeasonRatingEnabled", true),
+            tvEpisodeRatingEnabled = prefs.getBoolean("tvEpisodeRatingEnabled", true),
+            alignRatingsColumn = prefs.getBoolean("alignRatingsColumn", true),
+            alignmentMode = AlignmentMode.fromString(prefs.getString("alignmentMode", AlignmentMode.PROPORTIONAL.name)),
+            ratingColumnGap = prefs.getInt("ratingColumnGap", RatingColumnAligner.DEFAULT_COLUMN_GAP).coerceIn(1, 24),
+            imdbBadgePattern = prefs.getString("imdbBadgePattern", ImdbTagHelper.DEFAULT_BADGE_PATTERN)
+                ?.takeIf { it.isNotBlank() } ?: ImdbTagHelper.DEFAULT_BADGE_PATTERN,
+            omdbApiKey = prefs.getString("omdbApiKey", "") ?: ""
         )
     }
 
@@ -103,6 +120,14 @@ object AppPreferences {
             .putInt("watchdogIntervalHours", config.watchdogIntervalHours)
             .putBoolean("watchdogRequireCharging", config.watchdogRequireCharging)
             .putBoolean("watchdogRequireIdle", config.watchdogRequireIdle)
+            .putBoolean("moviesRatingEnabled", config.moviesRatingEnabled)
+            .putBoolean("tvSeasonRatingEnabled", config.tvSeasonRatingEnabled)
+            .putBoolean("tvEpisodeRatingEnabled", config.tvEpisodeRatingEnabled)
+            .putBoolean("alignRatingsColumn", config.alignRatingsColumn)
+            .putString("alignmentMode", config.alignmentMode.name)
+            .putInt("ratingColumnGap", config.ratingColumnGap.coerceIn(1, 24))
+            .putString("imdbBadgePattern", config.imdbBadgePattern.ifBlank { ImdbTagHelper.DEFAULT_BADGE_PATTERN })
+            .putString("omdbApiKey", config.omdbApiKey.trim())
             .putInt("prefs_version", CURRENT_PREFS_VERSION)
             .apply()
     }

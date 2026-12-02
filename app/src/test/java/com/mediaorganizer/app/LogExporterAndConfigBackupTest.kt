@@ -50,7 +50,15 @@ class LogExporterAndConfigBackupTest {
             watchdogEnabled = true,
             watchdogIntervalHours = 12,
             watchdogRequireCharging = true,
-            watchdogRequireIdle = true
+            watchdogRequireIdle = true,
+            moviesRatingEnabled = false,
+            tvSeasonRatingEnabled = true,
+            tvEpisodeRatingEnabled = false,
+            alignRatingsColumn = true,
+            alignmentMode = AlignmentMode.MONOSPACE,
+            ratingColumnGap = 6,
+            imdbBadgePattern = "[★ IMDb - {rating}]",
+            omdbApiKey = "demo-key"
         )
 
         val json = ConfigBackupManager.exportConfigToJson(original)

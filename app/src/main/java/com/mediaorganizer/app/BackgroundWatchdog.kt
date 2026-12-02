@@ -1,6 +1,8 @@
 package com.mediaorganizer.app
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -103,7 +105,7 @@ object WatchdogNotificationHelper {
             .addAction(0, "Organize Now", organizePendingIntent)
             .build()
 
-        NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_SCAN_PROMPT, notification)
+        notifySafely(context, NOTIFICATION_ID_SCAN_PROMPT, notification)
     }
 
     fun showManualNoFilesNotification(context: Context, message: String) {
@@ -129,7 +131,7 @@ object WatchdogNotificationHelper {
             .setContentIntent(pendingIntent)
             .build()
 
-        NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_SCAN_PROMPT, notification)
+        notifySafely(context, NOTIFICATION_ID_SCAN_PROMPT, notification)
     }
 
     fun showOrganizeResultNotification(context: Context, result: BatchExecutionResult) {
@@ -166,7 +168,16 @@ object WatchdogNotificationHelper {
             .setContentIntent(pendingIntent)
             .build()
 
-        NotificationManagerCompat.from(context).notify(NOTIFICATION_ID_ORGANIZE_RESULT, notification)
+        notifySafely(context, NOTIFICATION_ID_ORGANIZE_RESULT, notification)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun notifySafely(context: Context, id: Int, notification: Notification) {
+        if (!hasNotificationPermission(context)) return
+        try {
+            NotificationManagerCompat.from(context).notify(id, notification)
+        } catch (_: SecurityException) {
+        }
     }
 
     fun cancelScanPrompt(context: Context) {
@@ -248,31 +259,40 @@ class WatchdogScanWorker(
 
     private fun countReadyItems(items: List<MediaItem>, config: AppConfig): Int {
         var ready = 0
+        val existingMoviesStripped = File(config.movieDir).listFiles { f -> MediaScanner.isVideoFile(f) }
+            ?.map { ImdbTagHelper.stripImdbTags(it.nameWithoutExtension).lowercase() }
+            ?.toSet() ?: emptySet()
+
         for (item in items) {
             when (item) {
                 is MediaItem.Movie -> {
-                    val destName = NamingTemplateFormatter.formatMovieFilename(
+                    val expectedBase = NamingTemplateFormatter.formatMovieBaseStem(
                         template = config.movieTemplate,
                         movieName = item.movieName,
                         year = item.year,
-                        tags = item.tags,
-                        ext = item.file.extension
-                    )
-                    if (!File(config.movieDir, destName).exists()) {
+                        tags = item.tags
+                    ).lowercase()
+                    if (expectedBase !in existingMoviesStripped) {
                         ready++
                     }
                 }
                 is MediaItem.TvEpisode -> {
-                    val seasonFolder = File(File(config.tvDir, item.showName), String.format("%02d", item.season))
+                    val showDir = File(config.tvDir, item.showName)
+                    val matchingSeasonDirs = showDir.listFiles { d ->
+                        d.isDirectory && ImdbTagHelper.isSeasonFolderMatching(d.name, item.season)
+                    }?.toList() ?: emptyList()
+
                     val prefix = "${item.showName} ${item.tag}".lowercase()
-                    val alreadyOrganized = seasonFolder.listFiles()?.any { f ->
-                        MediaScanner.isVideoFile(f) && (
-                            f.name.lowercase().startsWith(prefix) ||
-                                MediaScanner.classifyTvEpisode(item.showName, f.name)?.let { ep ->
-                                    ep.season == item.season && ep.episode == item.episode
-                                } == true
-                            )
-                    } == true
+                    val alreadyOrganized = matchingSeasonDirs.any { seasonFolder ->
+                        seasonFolder.listFiles()?.any { f ->
+                            MediaScanner.isVideoFile(f) && (
+                                ImdbTagHelper.stripImdbTags(f.nameWithoutExtension).lowercase().startsWith(prefix) ||
+                                    MediaScanner.classifyTvEpisode(item.showName, f.name)?.let { ep ->
+                                        ep.season == item.season && ep.episode == item.episode
+                                    } == true
+                                )
+                        } == true
+                    }
                     if (!alreadyOrganized) {
                         ready++
                     }
@@ -335,7 +355,8 @@ class OrganizeNowWorker(
         val dao = AppDatabase.getInstance(applicationContext).transactionDao()
         val result = MediaBatchExecutor.executeBatch(
             items = previewItems,
-            transactionDao = dao
+            transactionDao = dao,
+            config = config
         )
 
         AppPreferences.setLastScanSubtitle(

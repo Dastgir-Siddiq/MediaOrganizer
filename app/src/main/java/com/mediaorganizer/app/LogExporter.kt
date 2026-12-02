@@ -44,7 +44,7 @@ object LogExporter {
     fun formatAsText(
         logs: List<String>,
         config: AppConfig,
-        appVersion: String = "1.0.0",
+        appVersion: String = BuildConfig.VERSION_NAME,
         device: String = "Android",
         sdkInt: Int = 0,
         nowMillis: Long = System.currentTimeMillis()
@@ -74,7 +74,7 @@ object LogExporter {
     fun formatAsJson(
         logs: List<String>,
         config: AppConfig,
-        appVersion: String = "1.0.0",
+        appVersion: String = BuildConfig.VERSION_NAME,
         device: String = "Android",
         sdkInt: Int = 0,
         nowMillis: Long = System.currentTimeMillis()

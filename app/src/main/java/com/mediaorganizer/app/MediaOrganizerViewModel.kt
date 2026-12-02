@@ -14,6 +14,7 @@ import com.mediaorganizer.app.data.AppDatabase
 import com.mediaorganizer.app.data.BatchWithRecords
 import com.mediaorganizer.app.data.CleanupBatchWithRecords
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -34,7 +35,12 @@ data class ScanPreviewItem(
     val proposedPath: String,
     val isSelected: Boolean = true,
     val status: RenameStatus = RenameStatus.PENDING,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val cleanBaseStem: String = "",
+    val imdbRating: Double? = null,
+    val imdbBadge: String? = null,
+    val seasonRating: Double? = null,
+    val seasonFolderName: String? = null
 )
 
 class MediaOrganizerViewModel(application: Application) : AndroidViewModel(application) {
@@ -42,6 +48,9 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
     private val database by lazy { AppDatabase.getInstance(getApplication()) }
     private val transactionDao by lazy { database.transactionDao() }
     private val cleanupDao by lazy { database.cleanupDao() }
+    private val imdbCacheDao by lazy { database.imdbCacheDao() }
+
+    val imdbDatasetState: StateFlow<ImdbDatasetState> = ImdbDatasetManager.datasetState
 
     // Directory settings
     var basePath by mutableStateOf(AppConfig.DEFAULT_BASE_PATH)
@@ -64,6 +73,17 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
     var watchdogIntervalHours by mutableStateOf(AppConfig.DEFAULT_WATCHDOG_INTERVAL_HOURS)
     var watchdogRequireCharging by mutableStateOf(true)
     var watchdogRequireIdle by mutableStateOf(false)
+
+    // IMDb ratings & column alignment settings
+    var moviesRatingEnabled by mutableStateOf(true)
+    var tvSeasonRatingEnabled by mutableStateOf(true)
+    var tvEpisodeRatingEnabled by mutableStateOf(true)
+    var alignRatingsColumn by mutableStateOf(true)
+    var alignmentMode by mutableStateOf(AlignmentMode.PROPORTIONAL)
+    var ratingColumnGap by mutableStateOf(RatingColumnAligner.DEFAULT_COLUMN_GAP)
+    var imdbBadgePattern by mutableStateOf(ImdbTagHelper.DEFAULT_BADGE_PATTERN)
+    var omdbApiKey by mutableStateOf("")
+    var isRefreshingImdbDataset by mutableStateOf(false)
 
     // Progress tracking
     var totalFilesScanned by mutableStateOf(0)
@@ -108,6 +128,7 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
 
     init {
         loadSettings(getApplication())
+        ImdbDatasetManager.refreshCachedStateSummary(getApplication<Application>().cacheDir)
         observeTransactionHistory()
         observeCleanupHistory()
     }
@@ -150,7 +171,15 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
             watchdogEnabled = watchdogEnabled,
             watchdogIntervalHours = watchdogIntervalHours,
             watchdogRequireCharging = watchdogRequireCharging,
-            watchdogRequireIdle = watchdogRequireIdle
+            watchdogRequireIdle = watchdogRequireIdle,
+            moviesRatingEnabled = moviesRatingEnabled,
+            tvSeasonRatingEnabled = tvSeasonRatingEnabled,
+            tvEpisodeRatingEnabled = tvEpisodeRatingEnabled,
+            alignRatingsColumn = alignRatingsColumn,
+            alignmentMode = alignmentMode,
+            ratingColumnGap = ratingColumnGap,
+            imdbBadgePattern = imdbBadgePattern,
+            omdbApiKey = omdbApiKey
         )
     }
 
@@ -168,6 +197,40 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
         watchdogIntervalHours = config.watchdogIntervalHours
         watchdogRequireCharging = config.watchdogRequireCharging
         watchdogRequireIdle = config.watchdogRequireIdle
+        moviesRatingEnabled = config.moviesRatingEnabled
+        tvSeasonRatingEnabled = config.tvSeasonRatingEnabled
+        tvEpisodeRatingEnabled = config.tvEpisodeRatingEnabled
+        alignRatingsColumn = config.alignRatingsColumn
+        alignmentMode = config.alignmentMode
+        ratingColumnGap = config.ratingColumnGap
+        imdbBadgePattern = config.imdbBadgePattern
+        omdbApiKey = config.omdbApiKey
+    }
+
+    fun refreshImdbDatasetCache() {
+        if (isRefreshingImdbDataset || isScanning || isRenaming) return
+        isRefreshingImdbDataset = true
+        addLog("⬇️ Refreshing IMDb dataset & ratings cache...")
+
+        viewModelScope.launch(Dispatchers.IO) {
+            ImdbRatingRepository.clearAllCachedRatings(imdbCacheDao)
+            val cacheDir = getApplication<Application>().cacheDir
+            val ok = ImdbDatasetManager.ensureDatasetsReady(
+                cacheDir = cacheDir,
+                forceRefresh = true,
+                onLog = { msg ->
+                    viewModelScope.launch(Dispatchers.Main) {
+                        addLog(msg)
+                    }
+                }
+            )
+            withContext(Dispatchers.Main) {
+                isRefreshingImdbDataset = false
+                if (!ok) {
+                    addLog("⚠️ Could not refresh full IMDb dataset; fallback lookups remain active.")
+                }
+            }
+        }
     }
 
     private fun observeTransactionHistory() {
@@ -401,12 +464,14 @@ class MediaOrganizerViewModel(application: Application) : AndroidViewModel(appli
 
         addLog("🚀 BATCH RENAMING STARTED: Processing ${itemsToRename.size} items...")
 
+        val config = currentConfig()
         viewModelScope.launch(Dispatchers.Default) {
             val updatedList = scannedItems.toMutableList()
             val result = withContext(Dispatchers.IO) {
                 MediaBatchExecutor.executeBatch(
                     items = scannedItems,
                     transactionDao = transactionDao,
+                    config = config,
                     onItemUpdated = { index, updatedItem ->
                         updatedList[index] = updatedItem
                         val snapshot = updatedList.toList()

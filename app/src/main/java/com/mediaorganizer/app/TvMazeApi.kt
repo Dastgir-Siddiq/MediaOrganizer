@@ -23,11 +23,51 @@ object TvMazeApi {
 
     // Session-scoped caches (cleared at the start of each scan batch)
     private val showIdCache = mutableMapOf<String, Int?>()
+    private val showImdbIdCache = mutableMapOf<String, String?>()
     private val tvmazeEpisodesCache = mutableMapOf<String, Map<Pair<Int, Int>, String>>()
 
     fun clearSessionCache() {
         showIdCache.clear()
+        showImdbIdCache.clear()
         tvmazeEpisodesCache.clear()
+    }
+
+    fun getCachedImdbId(show: String): String? {
+        return showImdbIdCache[show.lowercase().trim()]
+    }
+
+    fun fetchImdbIdFromTvMaze(show: String): String? {
+        val normalized = show.lowercase().trim()
+        if (showImdbIdCache.containsKey(normalized)) {
+            return showImdbIdCache[normalized]
+        }
+        findShowId(show)
+        val cached = showImdbIdCache[normalized]
+        if (!cached.isNullOrBlank()) return cached
+
+        val id = showIdCache[normalized] ?: return null
+        val url = "https://api.tvmaze.com/shows/$id"
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", USER_AGENT)
+            .get()
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val bodyString = response.body?.string() ?: return@use null
+                val mapType = object : TypeToken<Map<String, Any>>() {}.type
+                val map: Map<String, Any> = gson.fromJson(bodyString, mapType)
+                val ext = map["externals"] as? Map<*, *>
+                val imdb = (ext?.get("imdb") as? String)?.takeIf { it.startsWith("tt") }
+                if (imdb != null) {
+                    showImdbIdCache[normalized] = imdb
+                }
+                imdb
+            }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun <T> retryRequest(maxRetries: Int = 3, backoffMillis: Long = 1500, block: () -> T): T {
@@ -50,7 +90,7 @@ object TvMazeApi {
         throw lastErr ?: IOException("Request failed after $maxRetries retries")
     }
 
-    private fun singlesearch(query: String): Int? {
+    private fun singlesearch(query: String): Pair<Int, String?>? {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = String.format(TVMAZE_SEARCH_URL, encoded)
         val request = Request.Builder()
@@ -65,7 +105,10 @@ object TvMazeApi {
             val bodyString = response.body?.string() ?: return null
             val mapType = object : TypeToken<Map<String, Any>>() {}.type
             val map: Map<String, Any> = gson.fromJson(bodyString, mapType)
-            (map["id"] as? Double)?.toInt()
+            val id = (map["id"] as? Double)?.toInt() ?: return null
+            val externals = map["externals"] as? Map<*, *>
+            val imdb = (externals?.get("imdb") as? String)?.takeIf { it.startsWith("tt") }
+            Pair(id, imdb)
         }
     }
 
@@ -75,7 +118,7 @@ object TvMazeApi {
             .replace(Regex("[^a-z0-9]"), "")
     }
 
-    private fun multisearch(query: String, targetYear: String? = null): Int? {
+    private fun multisearch(query: String, targetYear: String? = null): Pair<Int, String?>? {
         val encoded = URLEncoder.encode(query, "UTF-8")
         val url = String.format(TVMAZE_MULTI_SEARCH_URL, encoded)
         val request = Request.Builder()
@@ -93,6 +136,7 @@ object TvMazeApi {
 
             val normalizedQuery = normalizeTitleForCompare(query)
             var bestId: Int? = null
+            var bestImdb: String? = null
             var bestScore = Int.MIN_VALUE
 
             for ((index, entry) in results.withIndex()) {
@@ -100,6 +144,8 @@ object TvMazeApi {
                 val id = (showObj["id"] as? Double)?.toInt() ?: continue
                 val name = showObj["name"] as? String ?: ""
                 val premiered = showObj["premiered"] as? String ?: ""
+                val externals = showObj["externals"] as? Map<*, *>
+                val imdb = (externals?.get("imdb") as? String)?.takeIf { it.startsWith("tt") }
                 val normName = normalizeTitleForCompare(name)
 
                 var score = (results.size - index)
@@ -114,9 +160,10 @@ object TvMazeApi {
                 if (score > bestScore) {
                     bestScore = score
                     bestId = id
+                    bestImdb = imdb
                 }
             }
-            bestId
+            bestId?.let { Pair(it, bestImdb) }
         }
     }
 
@@ -132,41 +179,46 @@ object TvMazeApi {
 
         // If show includes a year, try multisearch with year disambiguation first so remakes pick the right series.
         if (trailingYear != null && stripped.isNotEmpty()) {
-            val yearMatchedId = retryRequest { multisearch(stripped, trailingYear) }
-            if (yearMatchedId != null) {
-                showIdCache[normalized] = yearMatchedId
-                return yearMatchedId
+            val yearMatched = retryRequest { multisearch(stripped, trailingYear) }
+            if (yearMatched != null) {
+                showIdCache[normalized] = yearMatched.first
+                yearMatched.second?.let { showImdbIdCache[normalized] = it }
+                return yearMatched.first
             }
         }
 
         // 1. Try exact name via singlesearch
-        var id = retryRequest { singlesearch(show) }
-        if (id != null) {
-            showIdCache[normalized] = id
-            return id
+        var found = retryRequest { singlesearch(show) }
+        if (found != null) {
+            showIdCache[normalized] = found.first
+            found.second?.let { showImdbIdCache[normalized] = it }
+            return found.first
         }
 
         // 2. Strip trailing year and retry (e.g. "Sugar 2024" -> "Sugar")
         if (stripped.isNotEmpty() && stripped != show) {
-            id = retryRequest { singlesearch(stripped) }
-            if (id != null) {
-                showIdCache[normalized] = id
-                return id
+            found = retryRequest { singlesearch(stripped) }
+            if (found != null) {
+                showIdCache[normalized] = found.first
+                found.second?.let { showImdbIdCache[normalized] = it }
+                return found.first
             }
         }
 
         // 3. Fall back to multi-result search with exact-title scoring
-        id = retryRequest { multisearch(show, trailingYear) }
-        if (id != null) {
-            showIdCache[normalized] = id
-            return id
+        found = retryRequest { multisearch(show, trailingYear) }
+        if (found != null) {
+            showIdCache[normalized] = found.first
+            found.second?.let { showImdbIdCache[normalized] = it }
+            return found.first
         }
 
         if (stripped.isNotEmpty() && stripped != show) {
-            id = retryRequest { multisearch(stripped, trailingYear) }
-            if (id != null) {
-                showIdCache[normalized] = id
-                return id
+            found = retryRequest { multisearch(stripped, trailingYear) }
+            if (found != null) {
+                showIdCache[normalized] = found.first
+                found.second?.let { showImdbIdCache[normalized] = it }
+                return found.first
             }
         }
 
@@ -270,6 +322,8 @@ object TvMazeApi {
             val id = (showObj["id"] as? Double)?.toInt() ?: continue
             if (!seenIds.add(id)) continue
             val name = showObj["name"] as? String ?: continue
+            val externals = showObj["externals"] as? Map<*, *>
+            val altImdb = (externals?.get("imdb") as? String)?.takeIf { it.startsWith("tt") }
             val epLookup = try {
                 fetchEpisodesByShowId(id)
             } catch (_: Exception) {
@@ -277,6 +331,9 @@ object TvMazeApi {
             }
             val seasons = groupBySeason(epLookup)
             if (seasons.isNotEmpty()) {
+                if (altImdb != null) {
+                    showImdbIdCache[name.lowercase().trim()] = altImdb
+                }
                 candidates.add(name to seasons)
             }
         }
